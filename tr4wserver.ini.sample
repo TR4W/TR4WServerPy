@@ -29,11 +29,6 @@ ALLOW TIME SYNCHRONIZING = 1
 # 0 = off. Only matters for serial-exchange contests run multi-op.
 SERIAL NUMBER LOCKOUT = 0
 
-# SizeOf(ContestExchange) in bytes - the on-disk QSO record size. Only change
-# this if a TR4W update alters the record size and the server refuses to start
-# on a size mismatch.
-LOG RECORD SIZE = 376
-
 # Non-zero = serve a read-only HTML status page on this TCP port (bound to all
 # interfaces, no auth - closed LAN only). Must not equal PORT or PORT+1.
 # 0 = off.

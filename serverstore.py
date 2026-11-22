@@ -274,11 +274,19 @@ class ServerStore:
    def release(self):
       """Commit the held run.  Does nothing when no hold is in force.
 
-      A caller must ACK a held run only AFTER this returns (rule 11).
+      A caller must ACK a held run only AFTER this returns True (rule 11).
+      Returns False when the commit failed: the run is then rolled back, the
+      failure reported (see _fail), and nothing in it is durable.
       """
-      if self._held:
-         self._held = False
+      if not self._held:
+         return True
+      try:
          self._conn.execute('COMMIT')
+      except sqlite3.Error as e:
+         self._fail(e, 'commit the held run')
+         return False
+      self._held = False
+      return True
 
    def _fail(self, error, what):
       """Roll back, end any held run, report."""
@@ -441,6 +449,46 @@ class ServerStore:
       return self._conn.execute(
          'SELECT COALESCE(MAX(%s), 0) FROM qso' % SERIAL_SENT_COLUMN
       ).fetchone()[0]
+
+   def get_meta(self, key, default=None):
+      """The value of a meta row (rule 2's table), or default when absent."""
+      row = self._conn.execute(
+         'SELECT value FROM meta WHERE key = ?', (key,)).fetchone()
+      return default if row is None else row[0]
+
+   def set_meta(self, key, value):
+      """Set a meta row (insert or replace).  False after a database failure.
+
+      The server's `contest` lives here (design 13.7 ruling 4): the contest id
+      the first accepted station announced.  '' means none.
+      """
+      ok, _ = self._write(
+         lambda c: c.execute('INSERT OR REPLACE INTO meta (key, value) '
+                             'VALUES (?, ?)', (key, value)),
+         'set meta %s' % key)
+      return ok
+
+   def backup(self, dest_path):
+      """Copy the whole database to dest_path with SQLite's online backup.
+
+      For Clear-all-logs (design D9): the copy is taken BEFORE the clear and is
+      an ordinary server log, openable by this class.  Raises sqlite3.Error or
+      OSError when the copy cannot be made; the caller must not clear then.  A
+      held run is not part of the copy (the backup sees what is committed).
+      """
+      if os.path.exists(dest_path):
+         raise FileExistsError('backup target exists: %s' % dest_path)
+      dest = sqlite3.connect(dest_path)
+      try:
+         self._conn.backup(dest)
+      except Exception:
+         dest.close()
+         try:
+            os.remove(dest_path)
+         except OSError:
+            pass
+         raise
+      dest.close()
 
    def count(self):
       """The number of rows, committed or inside the held run."""

@@ -8,7 +8,9 @@ A Python port of the Delphi `TR4WSERVER` — the network multi-station server fo
 
 The wire protocol and on-disk log file format are dictated by the existing TR4W Delphi clients. **This server is a protocol-compatible reimplementation, not a redesign.** Any change that alters byte layout, field offsets, or message sizing will break interoperability with unmodified TR4W clients in the field.
 
-**This server speaks network protocol 2 (TR4W 5.x), and only that.** The first message after the password must be a `NET_HELLO_ID` (see *Network protocol 2* below); a D7 (4.x) station sends `NET_COMPUTERID_ID` first and is refused and dropped — a 4.x station never joins a 5.x network. **The git tag `d7-protocol` is the last server that spoke the D7 wire** (98-byte DX spot, letter-coded disconnect, no HELLO, no duplicate-id refusal); check it out to serve a 4.x network.
+**PROTOCOL 5 (2026-11-22, TR4W issues 300 and 341) CHANGED THIS: the QSO is no longer a 376-byte `ContestExchange`.** The three QSO messages are variable length (ids 1041 / 1051 / 1057, 2-byte id + 4-byte length + sender byte + UTF-8 JSON, `wire.py`), the log is a SQLite database (`SERVERLOG.tr4wsrv`, `serverstore.py`), and there is no backward compatibility. Wherever the sections below describe `ContestExchange` offsets, `LOG RECORD SIZE`, `SERVERLOG.TRW`, the whole-log CRC32 or the 384-byte QSO messages, they describe protocol 4 and are history: the design is `docs/TR4WSERVER_SQLITE_DESIGN.md` sections 13.1, 13.6 and 13.7 in the TR4W repository, `README.md` ("The QSO on the wire") and `CHANGES.md` are current. `tests/` holds the suite (`python -I -m unittest discover -s tests`).
+
+**This server speaks network protocol 5 (TR4W 5.x), and only that.** The first message after the password must be a `NET_HELLO_ID` (see *Network protocol 2* below, still true); a D7 (4.x) station sends `NET_COMPUTERID_ID` first and is refused and dropped — a 4.x station never joins a 5.x network. **The git tag `d7-protocol` is the last server that spoke the D7 wire** (98-byte DX spot, letter-coded disconnect, no HELLO, no duplicate-id refusal); check it out to serve a 4.x network.
 
 ## Source-of-truth: the Delphi project
 
@@ -23,7 +25,7 @@ The TR4W repo at `c:\TR4W` is a git checkout — `git -C c:\TR4W log -- tr4w/src
 
 ## Run / develop / deploy
 
-There is no build, no test suite, and no dependency file — the server uses only Python 3 standard library.
+There is no build and no dependency file — the server uses only the Python 3 standard library (`sqlite3` included). Tests: `python -I -m unittest discover -s tests` (Python 3.10+). `wire_columns.json` is the wire's column table, a copy of `tr4w/test/wire/columns.json` in the TR4W tree (a test pins it to `tests/data/columns.json`).
 
 - Run locally for development: `python3 tr4wserver.py`
 - Override config from CLI: `python3 tr4wserver.py -c <ini> -p <port> --password <pw>`

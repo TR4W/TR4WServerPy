@@ -23,7 +23,7 @@ python3 tr4wserver.py
 ```
 
 That's it. On first run it creates `tr4wserver.ini` (default config) and
-`SERVERLOG.TRW` (empty log file with a header) in the current directory, then
+`SERVERLOG.tr4wsrv` (an empty SQLite database) in the current directory, then
 listens on TCP port **1061** (main message bus) and **1062** (log-sync transfers).
 Default password is `TR4WSERVER` — change it before exposing the server outside
 your LAN (see [The INI file](#the-ini-file) below).
@@ -113,7 +113,6 @@ PORT = 1061
 SERVER PASSWORD = TR4WSERVER
 ALLOW TIME SYNCHRONIZING = 1
 SERIAL NUMBER LOCKOUT = 0
-LOG RECORD SIZE = 376
 WEB PORT = 0
 LOG LEVEL = INFO
 TRACE RX = 0
@@ -128,8 +127,8 @@ TAILCAT KEY FILE =
 | `PORT` | `1061` | TCP port for the main message bus. The log-sync port is always `PORT + 1`, so the server binds two ports total. |
 | `SERVER PASSWORD` | `TR4WSERVER` | 10-byte ASCII password. Every connecting TR4W client must send exactly this string. **Change it from the default if you can — anyone on your network who knows the default can join the server.** |
 | `ALLOW TIME SYNCHRONIZING` | `1` | When `1`, `NET_TIMESYN` packets from one station are relayed to the others (so all clients agree on UTC). Set to `0` to disable. |
-| `SERIAL NUMBER LOCKOUT` | `0` | Enables shared-serial coordination across multiple stations. When `1`, the server scans `SERVERLOG.TRW` at startup to find the highest `NumberSent` and seeds the next-serial counter to `max + 1`. Each connecting client is told the current next-serial; when any client reserves it (operator starts typing a callsign), the counter is bumped and every other free client is notified. Only matters in serial-exchange contests run as a multi-op with more than one station issuing serials at the same time. |
-| `LOG RECORD SIZE` | `376` | `SizeOf(ContestExchange)` in bytes. See [TR4W version compatibility](#tr4w-version-compatibility) — only touch this if a TR4W update has changed the on-disk QSO record size and the server refuses to start because of a size mismatch. |
+| `SERIAL NUMBER LOCKOUT` | `0` | Enables shared-serial coordination across multiple stations. When `1`, the server asks its log (`SERVERLOG.tr4wsrv`) for the highest `serial_sent` at startup and seeds the next-serial counter to `max + 1`. Each connecting client is told the current next-serial; when any client reserves it (operator starts typing a callsign), the counter is bumped and every other free client is notified. Only matters in serial-exchange contests run as a multi-op with more than one station issuing serials at the same time. |
+| `LOG RECORD SIZE` | — | **Gone with protocol 5.** The log is no longer a file of 376-byte records; a `LOG RECORD SIZE` left in an old INI is ignored. |
 | `WEB PORT` | `0` (off) | If non-zero, bring up a read-only HTML status page on this TCP port (bound to all interfaces). Auto-refreshes every 2 seconds. Convenient for watching activity from a phone or tablet during a contest without SSH. No authentication — only enable on a closed LAN. Must not equal `PORT` or `PORT+1`. |
 | `LOG LEVEL` | `INFO` | Logging verbosity. One of `TRACE`, `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` (case-insensitive). An unrecognized value logs a warning and falls back to `INFO`. `DEBUG` adds one line per inbound message (id + sender). `TRACE` is the most verbose tier (raw byte dumps + per-request web logs). Note: this gates the **whole** log stream, so `WARNING` or above also hides the INFO startup banner (Server IP, listening ports). |
 | `TRACE RX` | `0` (off) | When `1`, dump every received `recv()` chunk in hex plus each framed message ID, at TRACE level. **Protocol-debug only**, very verbose. Enabling it forces the effective log level to TRACE so the dumps appear regardless of `LOG LEVEL`. Overridable with `--trace-rx`. |
@@ -221,12 +220,11 @@ without editing the file, useful when you're trying something temporarily.
 
 This server is a **protocol-compatible reimplementation** of the Delphi
 `TR4WSERVER`, not a fork tied to any particular TR4W release. What matters for
-compatibility is the binary wire format the Delphi clients speak, which is
-defined by `VC.pas` in the TR4W source tree. As long as your clients and this
-server agree on the message record sizes and the `ContestExchange` layout, the
-server doesn't care which TR4W build is connecting.
+compatibility is the wire format the TR4W clients speak: the fixed-size records
+in `VC.pas` for everything but the QSO, and, since protocol 5, the QSO row
+described below.
 
-**This server speaks network protocol 4 (protocol 2 with a received year, protocol 3, and the sender's sent year, protocol 4, in the QSO record), which is TR4W 5.x from 2026-11-13.** A 5.x station's
+**This server speaks network protocol 5 (TR4W issues 300 and 341, 2026-11-22), and only that. There is no backward compatibility:** the QSO is no longer a 376-byte `ContestExchange`, so a protocol-4 TR4W is refused with `SM_PROTOCOL_MISMATCH` (the server's log names the protocol it spoke, and the station tells its operator which end to update), and protocol 4 and 5 stations cannot share a network. A 5.x station's
 first message is a `HELLO` (protocol version, computer id, program version and
 the id of the contest it is running); the server answers with its own, tells a
 newcomer what every other station announced, and relays any change. A TR4W
@@ -237,28 +235,52 @@ joins a 5.x network.** To serve a 4.x network, check out the git tag
 station and this server on different protocol versions refuse each other, and
 the station tells its operator which end to update.
 
-In practice that means:
+### The QSO on the wire (protocol 5)
 
-- **Routine TR4W releases that don't change any network record will Just Work.**
-  Most TR4W changes are UI, contest definitions, radio support, etc.
-- **A TR4W release that adds a field to one of the network records** (e.g. when
-  the `ssOperator` field was added to `TStationState`, or any future change to
-  `ContestExchange`) requires a corresponding update to this server's
-  message-size table. The server is built to surface that situation rather than
-  silently misbehaving:
-  - For QSO records: on startup, if `SERVERLOG.TRW` exists with a size that
-    isn't a multiple of `LOG RECORD SIZE`, the server refuses to run with a
-    clear log line. Either delete the log (start fresh) or update `LOG RECORD
-    SIZE` in the INI to the new `SizeOf(ContestExchange)`.
-  - For other records: a mismatched client connection produces a `Disconnecting
-    client: unknown or zero-size message ID …` log line, with a hex preview of
-    the offending bytes. That client is dropped; other clients are unaffected.
+The three QSO messages (new, edited, offline) are **variable length**: a 2-byte
+little-endian id, a 4-byte little-endian payload length, then the payload, which
+is one sender byte (the station's computer id, A=1; the server re-stamps it on
+relay from the accepted HELLO) and a UTF-8 JSON object. The ids are `1041` (new),
+`1051` (edited) and `1057` (offline); the old `1040` / `1050` / `1055` are
+deleted, are unknown ids, are logged (`retired protocol 4 …`) and the sender is
+disconnected. A payload over **60000** bytes is a protocol error: the sender is
+disconnected and the reason logged. Every other message keeps its fixed size, and
+the HELLO is still a fixed 70 bytes, parsed first.
 
-The currently-shipped defaults track TR4W log format **v1.7** (`SizeOf(ContestExchange) = 376`),
-with `TStationState` carrying the `ssOperator` field. See `CLAUDE.md` for the
-full table of message sizes and which `VC.pas` line each one was reconciled
-against — that's the file to update if you're chasing a future TR4W field
-addition.
+The JSON is the `qso` table's columns by name (`wire_columns.json`: name, whether
+numeric, default), a field left out when it equals its column's default (absent
+means the default, never "unchanged"), and a member `k`: the CRC-32 of the whole
+row as 8 hex digits. `wire.py` is the codec; `tests/test_wire.py` checks it byte
+for byte against the golden vectors the TR4W tree's independent
+`make_vectors.py` produced.
+
+A row whose JSON does not parse, whose checksum does not match, or whose numeric
+column holds anything but canonical digits is **rejected**: logged, not stored,
+not relayed, not acknowledged, and the link is NOT dropped.
+
+What the server does with a QSO:
+
+| message | stored | relayed to the other stations | acknowledged |
+|---------|--------|-------------------------------|--------------|
+| new | unless its `guid` is already held | only when it was stored | no |
+| edited | the newest row with that `guid` is rewritten whole | when the database accepted it (also for a `guid` not held, which stores nothing) | yes |
+| offline | unless its `guid` is already held; a run of them in one pass is one transaction | never | yes, after the commit, for a row stored or already held |
+
+**The sync port** (`PORT + 1`) streams the log to a station that joins late: a
+header frame `{"contest":"<id>","rows":N,"schema":5}`, then N row frames, each a
+4-byte little-endian length and the UTF-8 JSON row (no sender byte), in arrival
+order, all from one snapshot. `contest` is the contest id the first accepted
+station announced in its HELLO (kept in the database's `meta` table). The 19-byte
+log-info packet a station gets on connect now carries the **row count** in its
+server-size field; its checksum and contest fields are 0.
+
+**Clear all logs** copies the database to `SERVERLOG-backup-YYYYMMDD-HHMMSS.tr4wsrv`
+beside it first, and refuses to clear if the copy cannot be made. The server's
+contest is then reset to the requesting station's.
+
+If the log's file cannot be used (not a TR4W server database, another schema
+version, damaged) the server **refuses to start** and says why; it never reuses
+or migrates one.
 
 ---
 
@@ -266,7 +288,9 @@ addition.
 
 | File | Purpose |
 |------|---------|
-| `SERVERLOG.TRW` | The shared QSO log. Same on-disk format as TR4W's local `*.TRW` files — a header record followed by N `ContestExchange` records. Each client downloads this on connect via the sync port, then incremental QSOs are appended as they arrive. |
+| `SERVERLOG.tr4wsrv` | The shared QSO log: a SQLite database (WAL, `synchronous = FULL`) of the wire's columns, in arrival order. A station that joins late is streamed it on the sync port. `-wal` and `-shm` files appear beside it while it is open. Design: `docs/TR4WSERVER_SQLITE_DESIGN.md` in the TR4W repository, section 13.6 (`serverstore.py`). |
+| `SERVERLOG-backup-<date>-<time>.tr4wsrv` | A copy of the log taken just before Clear all logs. An ordinary server database; keep or delete it. |
+| `SERVERLOG.TRW` | **Not used any more.** An old protocol-4 log is reported once at startup and left where it is, never read and never deleted. |
 | `tr4wserver.ini` | Server configuration. Created with defaults if missing. |
 | `tr4wserver.log` | Not used by this Python port — the Delphi server writes one, but here all logging goes to stdout (and therefore systemd's journal). |
 
@@ -282,7 +306,9 @@ All of these are gitignored so they're never committed.
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
 | `Cannot bind to port 1061: …` at startup | Another `tr4wserver` is already running on the box, or another process is using the port | `sudo systemctl status tr4wserver`; kill any stray instance |
-| `SERVERLOG.TRW size … is not a multiple of LOG RECORD SIZE=376` | TR4W's `ContestExchange` record size has changed | Either delete `SERVERLOG.TRW` (loses the existing log) or set `LOG RECORD SIZE` in `tr4wserver.ini` to the new value |
+| The server will not start: `… is not a TR4W server log` / `has schema_version …` / `failed its integrity check` | `SERVERLOG.tr4wsrv` is not this server's database, or another version of it, or damaged | Move it aside (it is left untouched) and restart for a new empty log |
+| `rejected a … row: bad checksum` (or `not JSON`, `numeric`) | A station sent a QSO row that does not verify; it was not stored or relayed | Update the station; the link stays up |
+| `frame declares a payload of N bytes, over the 60000-byte cap` | A station is out of sync or on another protocol | The station is disconnected; capture with `--trace-rx` |
 | `Client <ip> - invalid password` | Client's `Server password` doesn't match `SERVER PASSWORD` in the INI | Sync the values |
 | A station is dropped at once, `first message was not HELLO` | It is a TR4W 4.x (Delphi 7) station, or something else that does not speak network protocol 2 | Use TR4W 5.x on every station, or run the `d7-protocol` tag of this server for a 4.x network |
 | A station is dropped at once, `refused, it speaks network protocol N` | Station and server are on different protocol versions | Update the older of the two (the station says which) |

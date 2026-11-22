@@ -13,18 +13,22 @@ import struct
 import threading
 import configparser
 import concurrent.futures
+import json
 import os
 import html
 import signal
+import sqlite3
 import sys
 import time
-import zlib
 from dataclasses import dataclass, field
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional, Tuple
 from pathlib import Path
 import logging
+
+import serverstore
+import wire
 
 # Configure logging
 logging.basicConfig(
@@ -65,9 +69,12 @@ PASSWORD_RECV_TIMEOUT    = 10    # initial handshake — short, not 5 min
 HEARTBEAT_INTERVAL       = 60    # log a one-line stats heartbeat every minute
 DISPLAY_REFRESH_INTERVAL = 2     # interactive --display redraw cadence
 WEB_REFRESH_INTERVAL     = 2     # browser meta-refresh cadence for --web-port
-# Largest legitimate message is NET_PARAMETER_ID (514 bytes); anything past
-# this in a single un-framed buffer means we're out of sync with the client.
-MAX_CLIENT_BUFFER        = 8192
+# Network protocol 5: the largest frame is a QSO message, 6 header bytes plus
+# MAX_WIRE_PAYLOAD; a receive chunk is RECV_CHUNK.  A frame is consumed only when
+# whole, so the buffer never holds more than one partial frame plus one chunk
+# (60005 + 65536 < 131072).  Anything past this means we are out of sync.
+MAX_CLIENT_BUFFER        = 131072
+RECV_CHUNK               = 65536
 
 # ============================================================================
 # Protocol Constants (from VC.pas)
@@ -78,9 +85,11 @@ NET_MESSAGESTATE_ID = 1000
 NET_LOGCOMPARE_ID = 1010
 NET_INTERCOMMESSAGE_ID = 1020
 NET_NETWORKDXSPOT_ID = 1030
-NET_QSOINFO_ID = 1040
-NET_EDITEDQSO_ID = 1050
-NET_OFFLINEQSO_ID = 1055
+# Protocol 5 QSO messages: variable length (see WIRE_HEADER).  The protocol 4
+# ids 1040 / 1050 / 1055 are deleted and are unknown ids now (RETIRED_QSO_IDS).
+NET_WIRE_QSO_ID = 1041
+NET_WIRE_EDIT_ID = 1051
+NET_WIRE_OFFLINE_ID = 1057
 NET_THIS_QTC_WAS_SEND_ID = 1056
 NET_TAKESERVERQSO_ID = 1060
 NET_TIMESYN_ID = 1070
@@ -100,9 +109,9 @@ MESSAGE_NAMES = {
     NET_LOGCOMPARE_ID: 'LOGCOMPARE',
     NET_INTERCOMMESSAGE_ID: 'INTERCOMMESSAGE',
     NET_NETWORKDXSPOT_ID: 'NETWORKDXSPOT',
-    NET_QSOINFO_ID: 'QSOINFO',
-    NET_EDITEDQSO_ID: 'EDITEDQSO',
-    NET_OFFLINEQSO_ID: 'OFFLINEQSO',
+    NET_WIRE_QSO_ID: 'WIRE_QSO',
+    NET_WIRE_EDIT_ID: 'WIRE_EDIT',
+    NET_WIRE_OFFLINE_ID: 'WIRE_OFFLINE',
     NET_THIS_QTC_WAS_SEND_ID: 'THIS_QTC_WAS_SEND',
     NET_TAKESERVERQSO_ID: 'TAKESERVERQSO',
     NET_TIMESYN_ID: 'TIMESYN',
@@ -146,7 +155,30 @@ SM_PROTOCOL_MISMATCH_MESSAGE = 8330
 # SENDER sent (YearSentKnown at byte 327, YearSent at 328..329, from the same
 # reserved bytes). Still 376 / 384 bytes, still stored and relayed whole and
 # unread; the number moves because the two ends must be equal.
-NET_PROTOCOL_VERSION = 4
+# 5 (2026-11-22, TR4W issues 300 and 341, design 13.7): the QSO is carried as a
+# JSON row of the qso table's columns, not as a 376-byte ContestExchange; the
+# three QSO messages are variable length with new ids; the server's log is a
+# SQLite database; there is no backward compatibility.  A protocol 4 station is
+# refused with SM_PROTOCOL_MISMATCH like any other version.
+NET_PROTOCOL_VERSION = 5
+
+# A variable-length message: 2-byte LE id, 4-byte LE payload length, payload.
+# For the QSO messages the payload is 1 sender byte (the station's ordinal, which
+# the server re-stamps on relay) followed by the UTF-8 JSON row (wire.py).
+WIRE_HEADER = struct.Struct('<HI')
+SIZE_OF_WIRE_HEADER = WIRE_HEADER.size        # 6
+MAX_WIRE_PAYLOAD = 60000
+VARIABLE_MESSAGE_IDS = (NET_WIRE_QSO_ID, NET_WIRE_EDIT_ID, NET_WIRE_OFFLINE_ID)
+# Protocol 4's fixed-size QSO ids: unknown now, but named in the log.
+RETIRED_QSO_IDS = {1040: 'QSOINFO', 1050: 'EDITEDQSO', 1055: 'OFFLINEQSO'}
+
+# The sync port: a header frame then one frame per row, each a 4-byte LE length
+# and UTF-8 JSON (design 13.7).
+SYNC_FRAME = struct.Struct('<I')
+LOG_FILE_NAME = 'SERVERLOG' + serverstore.SERVER_LOG_EXTENSION
+OLD_LOG_FILE_NAME = 'SERVERLOG.TRW'
+COLUMNS_FILE_NAME = 'wire_columns.json'
+META_CONTEST = 'contest'
 HELLO_STRUCT = struct.Struct('<HHBB16s48s')   # id, protocol, computer id, reserved, version, contest id
 SIZE_OF_HELLO = HELLO_STRUCT.size             # 70
 
@@ -158,20 +190,9 @@ SERVER_HELLO_VERSION = "python-1.1"   # the version text in the server's HELLO (
 SEND_TR4W = b'TR4W'
 PASS_TR4W = b'PASS'
 
-# Dummy contest ID used when log is empty
-DUMMYCONTEST = 0
-
 # ============================================================================
 # Data Structures
 # ============================================================================
-
-# Default SizeOf(ContestExchange) for a Delphi build with {$A8} alignment as of
-# log format v1.7 (VC.pas:190 LOGVERSION4='7'). The Delphi compiler computes
-# this at build time; we have to track it. Override in tr4wserver.ini if you
-# are talking to clients built against a different VC.pas. The startup check in
-# init_log_file refuses to run if the existing SERVERLOG.TRW is not a multiple
-# of this value (matches Delphi tr4wserver.dpr:70-83).
-DEFAULT_LOG_RECORD_SIZE = 376
 
 # Default logging verbosity. Overridable via the LOG LEVEL INI key; accepts the
 # standard names DEBUG / INFO / WARNING / ERROR / CRITICAL. Note that --trace-rx
@@ -234,6 +255,19 @@ class UnknownMessageError(Exception):
     The Delphi server falls through silently on unknown IDs, which risks an
     infinite reparse loop on layout drift. We disconnect that one client
     instead so the mismatch is visible in the logs."""
+
+
+class _OfflineRun:
+    """One process_buffer pass's run of OFFLINE rows (design 13.6 rule 11).
+    `locked`: this pass holds log_lock and the store's held transaction.
+    `acks`: rows stored or already held, to be acknowledged AFTER the commit.
+    `failed`: the database failed; the run was rolled back, nothing is acked."""
+    __slots__ = ('locked', 'acks', 'failed')
+
+    def __init__(self):
+        self.locked = False
+        self.acks = 0
+        self.failed = False
 
 
 class ProtocolViolationError(Exception):
@@ -519,42 +553,6 @@ SNT_FREE     = 0
 SNT_RESERVED = 1
 SNT_UNKNOWN  = 2
 
-# Byte offset of the NumberSent field within ContestExchange. Derived by
-# walking the record fields in VC.pas:1517 under {$A8} alignment:
-#   tSysTime[0..5] + Band[6] + Mode[7] + ceQSOID1[8..11] + ceQSOID2[12..15]
-#   + Frequency[16..19] + 8 bool/byte fields[20..27]
-#   + PostalCode_old[28..34] + ZERO_01[35]
-#   + Prefix[36..42] + ZERO_02[43]
-#   + Callsign[44..57] + Age[58] + ceWasSendInQTC[59]
-#   + 4 mult bools[60..63] + ExtMode[64] + ExchString[65..105]
-#   + ceClass[106..109] + 4 bytes[110..113]
-#   + QTH[114..145] + DXQTH[146..151] + ZERO_05[152] + Radio[153]
-#   + DomMultQTH[154..164] + ZERO_06[165]
-#   + DomesticQTH[166..176] + ZERO_07[177]
-#   + Name[178..188] + ZERO_08[189]
-#   + Power[190..196] + ZERO_09[197]
-#   + 2 bytes padding to 4-byte alignment[198..199]
-#   + NumberReceived[200..203]
-#   + NumberSent[204..207]   <-- this offset
-# If a future TR4W release adds/reorders fields before NumberSent, update both
-# this constant and LOG RECORD SIZE.
-CE_NUMBER_SENT_OFFSET = 204
-
-# Byte offset of ceContest within ContestExchange. Continuing the field walk
-# from NumberSent: + RSTSent[208..209] + RSTReceived[210..211]
-# + QTHString[212..222] + ZERO_10[223] + RandomCharsSent[224..229]
-# + TenTenNum[230..231] + Chapter[232..236] + ZERO_11[237]
-# + 4 bool/byte fields[238..241] + Zone[242] + NameSent[243]
-# + Kids[244..264] + ceContest[265]. One byte; ContestType enum under {$Z1}.
-CE_CONTEST_OFFSET = 265
-
-# ContestExchange field offsets used by the "last QSO" display line. See the
-# CE_NUMBER_SENT_OFFSET comment above for the full prefix walk.
-CE_BAND_OFFSET     = 6      # BandType (1 byte enum)
-CE_MODE_OFFSET     = 7      # ModeType (1 byte enum)
-CE_FREQ_OFFSET     = 16     # Frequency, signed Int32 LE
-CE_CALLSIGN_OFFSET = 44     # Pascal string[13] — 1 length byte + up to 13 chars
-
 # Display strings for the BandType / ModeType enums. Index = enum value.
 # Mirrors VC.pas:1275 (BandStringsArrayWithOutSpaces) and VC.pas:1239
 # (ModeStringArray). Update if BandType in VC.pas gains entries — order is
@@ -570,34 +568,25 @@ MODE_NAMES = ['CW', 'DIGI', 'SSB', 'BTH', 'NON', 'FM']
 # Message size table
 # ============================================================================
 #
-# Sizes are derived from the current Delphi VC.pas record definitions and the
-# tr4wserver.cfg compiler switches ({$A8} alignment, {$Z1} 1-byte enums). All
-# message records except the QSO/spot ones are `packed record`s so their size
-# is just the byte sum of their fields. ContestExchange and TSpotRecord are
-# unpacked, so they pad to multiples of 4 under {$A8}.
-#
-# Re-verify against VC.pas after any field add — the Delphi server gets the
-# new size for free via SizeOf(...) at compile time, but this Python port has
-# to be updated explicitly. See CLAUDE.md for the full table.
-def _build_message_sizes(log_record_size: int) -> Dict[int, int]:
-   net_qso_info_size = log_record_size + 8  # TNetQSOInformation: 2+CE+4+1+1
-   return {
-      NET_MESSAGESTATE_ID:    64,   # TMessageState (VC.pas:407)
-      NET_STATIONSTATUS_ID:   46,   # TStationState (VC.pas:1362; +ssOperator from commit 6708783)
-      NET_NETWORKDXSPOT_ID:  106,   # TNetDXSpot = 2 + SizeOf(TSpotRecord)=104 (FSysTime became a TDateTime, TR4W b285baf7; was 98 / 96)
-      NET_TIMESYN_ID:         20,   # TNetTimeSync (VC.pas:1995)
-      NET_PARAMETER_ID:      514,   # TParameterToNetwork (VC.pas:2006) = 2 + 256 + 256
-      NET_INTERCOMMESSAGE_ID: 84,   # TIntercomMessage (VC.pas:2013) = 2 + 1 + 81 (Str80)
-      NET_EDITEDQSO_ID:       net_qso_info_size,
-      NET_OFFLINEQSO_ID:      net_qso_info_size,
-      NET_QSOINFO_ID:         net_qso_info_size,
-      NET_CLIENTSTATUS_ID:     3,   # TClientStatus (VC.pas:1384) = 2 + 1
-      NET_SPOTVIANETWORK_ID:  48,   # TSendSpotViaNetwork (VC.pas:1475) = 2 + 46
-      NET_COMPUTERID_ID:       4,   # TComputerNetID (VC.pas:1483)
-      NET_SERVERMESSAGE_ID:    8,   # TServerMessage (VC.pas:2020)
-      NET_HELLO_ID:     SIZE_OF_HELLO,   # THelloMessage (uNetHello.pas) = 2+2+1+1+16+48
-   }
-
+# FIXED-size messages only.  Sizes are derived from the Delphi VC.pas record
+# definitions and the tr4wserver.cfg compiler switches ({$A8} alignment, {$Z1}
+# 1-byte enums); all of these records are `packed`, so a size is the byte sum of
+# its fields (TSpotRecord is not packed and pads to 104).  The three QSO
+# messages are NOT here: they are variable length (WIRE_HEADER) and framed by
+# process_buffer.  Re-verify against VC.pas after any field add.
+MESSAGE_SIZES: Dict[int, int] = {
+   NET_MESSAGESTATE_ID:    64,   # TMessageState (VC.pas:407)
+   NET_STATIONSTATUS_ID:   46,   # TStationState (VC.pas:1362; +ssOperator from commit 6708783)
+   NET_NETWORKDXSPOT_ID:  106,   # TNetDXSpot = 2 + SizeOf(TSpotRecord)=104 (FSysTime became a TDateTime, TR4W b285baf7; was 98 / 96)
+   NET_TIMESYN_ID:         20,   # TNetTimeSync (VC.pas:1995)
+   NET_PARAMETER_ID:      514,   # TParameterToNetwork (VC.pas:2006) = 2 + 256 + 256
+   NET_INTERCOMMESSAGE_ID: 84,   # TIntercomMessage (VC.pas:2013) = 2 + 1 + 81 (Str80)
+   NET_CLIENTSTATUS_ID:     3,   # TClientStatus (VC.pas:1384) = 2 + 1
+   NET_SPOTVIANETWORK_ID:  48,   # TSendSpotViaNetwork (VC.pas:1475) = 2 + 46
+   NET_COMPUTERID_ID:       4,   # TComputerNetID (VC.pas:1483)
+   NET_SERVERMESSAGE_ID:    8,   # TServerMessage (VC.pas:2020)
+   NET_HELLO_ID:     SIZE_OF_HELLO,   # THelloMessage (uNetHello.pas) = 2+2+1+1+16+48
+}
 
 # ============================================================================
 # TR4W Server Implementation
@@ -606,13 +595,16 @@ def _build_message_sizes(log_record_size: int) -> Dict[int, int]:
 class TR4WServer:
     """TR4W Network Server for multi-station ham radio logging"""
 
-    def __init__(self, config_file: str = "tr4wserver.ini"):
+    def __init__(self, config_file: str = "tr4wserver.ini",
+                 log_path: Optional[str] = None):
+        """`log_path` names the server's SQLite log; None means SERVERLOG.tr4wsrv
+        in the current directory (under the shipped systemd unit, the program
+        directory)."""
         self.config_file = config_file
         self.port = DEFAULT_PORT
         self.password = "TR4WSERVER"
         self.allow_time_sync = True
         self.serial_number_lockout = False
-        self.log_record_size = DEFAULT_LOG_RECORD_SIZE
         self.log_level = logging.INFO  # overridden by LOG LEVEL in load_config
         # Raw-byte trace toggles. Set by TRACE RX / TRACE TX (INI) or
         # --trace-rx / --trace-tx (CLI). Enabling either forces the effective
@@ -628,8 +620,8 @@ class TR4WServer:
         # the client list.
         self.next_serial = 1
 
-        # Last QSO that flowed through the server (any of QSOINFO / OFFLINEQSO
-        # / EDITEDQSO). dict with keys: when, call, band, mode, freq, sender,
+        # Last QSO that flowed through the server (any of WIRE_QSO / WIRE_OFFLINE
+        # / WIRE_EDIT). dict with keys: when, call, band, mode, freq, sender,
         # action. None until first QSO is seen. Replaced atomically — reads
         # don't need a lock.
         self.last_qso: Optional[Dict] = None
@@ -657,21 +649,16 @@ class TR4WServer:
         self.running = False
         self._stop_event = threading.Event()  # signals heartbeat/display loops
 
-        self.log_file_path = "SERVERLOG.TRW"
-        self.log_lock = threading.Lock()
-        # The (ceQSOID1, ceQSOID2) pairs the log holds, so a QSO sent twice
-        # (a station catching up after a lost link, or after a crash) is stored
-        # and relayed once. The log file is the authority: the set was built from
-        # a file of _qso_ids_size bytes and is rebuilt when the file is another
-        # size (cleared, replaced, appended to by someone else).
-        self._qso_ids = set()
-        self._qso_ids_size = -1
+        self.log_file_path = log_path or LOG_FILE_NAME
+        # Guards the ServerStore's one write connection.  A RLOCK: a run of
+        # OFFLINE rows holds it from the first row to the commit (see
+        # process_buffer), and other messages in the same pass take it again.
+        self.log_lock = threading.RLock()
+        self.store: Optional[serverstore.ServerStore] = None
+        self.codec: Optional[wire.WireCodec] = None
 
         self.bytes_received = 0
         self.bytes_sent = 0
-
-        self.server_crc32 = 0
-        self.server_crc32_changed = True
 
         # Bounded thread pool keeps slow reverse-DNS off the accept hot path.
         self._resolver = concurrent.futures.ThreadPoolExecutor(
@@ -679,8 +666,7 @@ class TR4WServer:
         )
 
         self.load_config()
-        # Built after config so the QSO message size tracks log_record_size.
-        self.message_sizes = _build_message_sizes(self.log_record_size)
+        self.message_sizes = MESSAGE_SIZES
         self.init_log_file()
         # Seed next_serial from the on-disk log. Matches Delphi's
         # ScanLogForSerialsNumbers call from tr4wserver.dpr:96.
@@ -713,7 +699,6 @@ class TR4WServer:
             self.password = config.get(section, 'SERVER PASSWORD', fallback='TR4WSERVER')
             self.allow_time_sync = config.getint(section, 'ALLOW TIME SYNCHRONIZING', fallback=1) == 1
             self.serial_number_lockout = config.getint(section, 'SERIAL NUMBER LOCKOUT', fallback=0) == 1
-            self.log_record_size = config.getint(section, 'LOG RECORD SIZE', fallback=DEFAULT_LOG_RECORD_SIZE)
             self.web_port = config.getint(section, 'WEB PORT', fallback=0)
             self.trace_rx = config.getint(section, 'TRACE RX', fallback=0) == 1
             self.trace_tx = config.getint(section, 'TRACE TX', fallback=0) == 1
@@ -745,7 +730,6 @@ class TR4WServer:
             'SERVER PASSWORD': self.password,
             'ALLOW TIME SYNCHRONIZING': '1' if self.allow_time_sync else '0',
             'SERIAL NUMBER LOCKOUT': '1' if self.serial_number_lockout else '0',
-            'LOG RECORD SIZE': str(self.log_record_size),
             'WEB PORT': str(self.web_port),
             'LOG LEVEL': logging.getLevelName(self.log_level),
             'TRACE RX': '1' if self.trace_rx else '0',
@@ -758,83 +742,39 @@ class TR4WServer:
             config.write(f)
 
     def init_log_file(self):
-        """Initialize/validate the server log file.
+        """Open the server's SQLite log (SERVERLOG.tr4wsrv), creating it when
+        there is none.
 
-        Refuses to start if an existing SERVERLOG.TRW is not a multiple of
-        log_record_size — that almost always means the Delphi side grew a
-        ContestExchange field and this Python port hasn't caught up. Same
-        check Delphi does at tr4wserver.dpr:70."""
-        if not os.path.exists(self.log_file_path):
-            with open(self.log_file_path, 'wb') as f:
-                f.write(self.create_log_header())
-            logger.info(f"Created new log file: {self.log_file_path} "
-                        f"(record size {self.log_record_size})")
-            return
+        An existing SERVERLOG.TRW beside it is the protocol 4 log: it is
+        REPORTED once here and left where it is, never read, never deleted
+        (design 13.7: no backward compatibility, and no data destroyed).
 
-        size = os.path.getsize(self.log_file_path)
-        if size == 0:
-            with open(self.log_file_path, 'wb') as f:
-                f.write(self.create_log_header())
-            logger.info(f"Wrote header to empty log file: {self.log_file_path}")
-            return
-
-        if size % self.log_record_size != 0:
-            raise RuntimeError(
-                f"{self.log_file_path} size {size} is not a multiple of the "
-                f"configured LOG RECORD SIZE={self.log_record_size}. This "
-                f"usually means the Delphi ContestExchange layout has changed. "
-                f"Either update LOG RECORD SIZE in {self.config_file} to match "
-                f"the current SizeOf(ContestExchange) from VC.pas, or delete "
-                f"{self.log_file_path} to start fresh."
-            )
-
-    def create_log_header(self) -> bytes:
-        """Create log file header (same byte size as ContestExchange).
-
-        Layout from VC.pas:4023 (LogHeader constant): 8B version string +
-        16B file desc + 36B warning + zero pad to log_record_size."""
-        version_string = b'v1.7\x00 \r\n'           # LOGVERSION1..4 + pad (VC.pas:187-190)
-        file_desc      = b'TR4W LOG FILE \r\n'      # 16 bytes
-        warning        = b'WARNING: DO NOT EDIT THIS FILE!\r\n\r\n\x00'  # 36 bytes
-        dummy          = b'\x00' * (self.log_record_size - 60)
-        return version_string + file_desc + warning + dummy
-
-    def get_log_size(self) -> int:
-        """Get current log file size"""
-        try:
-            return os.path.getsize(self.log_file_path)
-        except:
-            return 0
+        A file that is not this server's log (wrong application id, schema
+        version or columns, or failing its integrity check) raises
+        serverstore.ServerStoreError and the server does not start; it is
+        never silently reused or migrated (design 13.6 rule 12)."""
+        program_dir = os.path.dirname(os.path.abspath(__file__))
+        columns = serverstore.load_columns(
+            os.path.join(program_dir, COLUMNS_FILE_NAME))
+        self.codec = wire.WireCodec(columns)
+        old_log = os.path.join(
+            os.path.dirname(os.path.abspath(self.log_file_path)), OLD_LOG_FILE_NAME)
+        if os.path.exists(old_log):
+            logger.warning(
+                f"{old_log} is the protocol 4 server log. This server (protocol "
+                f"{NET_PROTOCOL_VERSION}) does not read it; it is left in place. "
+                f"Its QSOs are not served.")
+        self.store = serverstore.ServerStore(self.log_file_path, columns)
+        logger.info(f"Server log: {self.log_file_path} ({self.get_qso_count()} QSOs)")
 
     def get_qso_count(self) -> int:
-        """Get number of QSOs in log"""
-        size = self.get_log_size()
-        if size <= self.log_record_size:
-            return 0
-        return (size - self.log_record_size) // self.log_record_size
-
-    def calculate_log_crc32(self) -> int:
-        """Streaming CRC32 of SERVERLOG.TRW. Cached until server_crc32_changed
-        flips back to True. Streaming keeps RAM use bounded for multi-day
-        contests on a Pi."""
-        if not self.server_crc32_changed:
-            return self.server_crc32
-
-        crc = 0
-        try:
-            with open(self.log_file_path, 'rb') as f:
-                while True:
-                    chunk = f.read(65536)
-                    if not chunk:
-                        break
-                    crc = zlib.crc32(chunk, crc)
-            self.server_crc32 = crc & 0xFFFFFFFF
-            self.server_crc32_changed = False
-        except OSError as e:
-            logger.error(f"CRC32 of {self.log_file_path} failed: {e}")
-            self.server_crc32 = 0
-
-        return self.server_crc32
+        """Number of QSOs in the log (committed ones)."""
+        with self.log_lock:
+            try:
+                return self.store.count()
+            except Exception as e:
+                logger.warning(f"get_qso_count: {e}")
+                return 0
 
     def check_password(self, data: bytes) -> bool:
         """Verify client password"""
@@ -1140,8 +1080,8 @@ class TR4WServer:
         return bytes(buf)
 
     def handle_sync_client(self, client_socket: socket.socket, addr: Tuple[str, int]):
-        """Send the full SERVERLOG.TRW to a sync client. Bounded by socket
-        timeouts so a slow consumer can't hold log_lock indefinitely."""
+        """Stream the server log to a sync client (see _send_sync_stream).
+        Bounded by socket timeouts so a slow consumer can't hang the thread."""
         client_socket.settimeout(PASSWORD_RECV_TIMEOUT)
         self._set_send_timeout(client_socket, SOCKET_SEND_TIMEOUT)
         try:
@@ -1162,24 +1102,8 @@ class TR4WServer:
             if not self.check_password(data):
                 return
 
-            with self.log_lock:
-                log_size = self.get_log_size()
-
-                if not self._safe_sendall(client_socket, struct.pack('<I', log_size)):
-                    logger.warning(f"Sync client {addr[0]} disconnected before header")
-                    return
-
-                with open(self.log_file_path, 'rb') as f:
-                    while True:
-                        chunk = f.read(4096)
-                        if not chunk:
-                            break
-                        if not self._safe_sendall(client_socket, chunk):
-                            logger.warning(f"Sync client {addr[0]} disconnected mid-transfer")
-                            return
-                        self.bytes_sent += len(chunk)
-
-            logger.info(f"Sent log file to {addr[0]} ({log_size} bytes)")
+            if not self._send_sync_stream(client_socket, addr[0]):
+                return
 
         except OSError as e:
             logger.error(f"Sync client {addr[0]} I/O error: {e}")
@@ -1190,6 +1114,49 @@ class TR4WServer:
                 client_socket.close()
             except OSError:
                 pass
+
+    def _sync_header(self, rows: int) -> bytes:
+        """The sync stream's first frame: {"contest","rows","schema"}, as a
+        4-byte LE length and UTF-8 JSON (design 13.7)."""
+        with self.log_lock:
+            contest = self.store.get_meta(META_CONTEST, '') or ''
+        text = json.dumps({'contest': contest, 'rows': rows,
+                           'schema': NET_PROTOCOL_VERSION},
+                          ensure_ascii=False, separators=(',', ':'))
+        body = text.encode('utf-8')
+        return SYNC_FRAME.pack(len(body)) + body
+
+    def _sync_row_frame(self, values: List[str]) -> bytes:
+        """One row of the sync stream: 4-byte LE length and the UTF-8 JSON row
+        (defaults omitted, "k" the checksum), with no sender byte."""
+        body = self.codec.encode(values).encode('utf-8')
+        return SYNC_FRAME.pack(len(body)) + body
+
+    def _send_sync_stream(self, client_socket: socket.socket, peer: str) -> bool:
+        """Stream the log to a sync client: the header frame, then every row
+        in arrival order.  ALL the rows come from ONE read_all snapshot of what
+        is committed, so a QSO arriving meanwhile is neither half-sent nor
+        counted in the header and missing from the rows.  Only the header's
+        `contest` is read from the write connection (briefly, under log_lock);
+        the rows are read on a connection of their own, so a slow consumer
+        never holds log_lock.  Returns True when the whole stream was sent."""
+        rows = self.store.read_all()
+        out = bytearray(self._sync_header(len(rows)))
+        for values in rows:
+            out += self._sync_row_frame(values)
+            if len(out) >= 65536:
+                if not self._safe_sendall(client_socket, bytes(out)):
+                    logger.warning(f"Sync client {peer} disconnected mid-transfer")
+                    return False
+                self.bytes_sent += len(out)
+                out.clear()
+        if out:
+            if not self._safe_sendall(client_socket, bytes(out)):
+                logger.warning(f"Sync client {peer} disconnected before the end")
+                return False
+            self.bytes_sent += len(out)
+        logger.info(f"Sent the log to {peer} ({len(rows)} QSOs)")
+        return True
 
     def handle_client(self, client_socket: socket.socket):
         """Drain messages from a connected client until it disconnects, times
@@ -1204,7 +1171,7 @@ class TR4WServer:
 
         while self.running:
             try:
-                data = client_socket.recv(4096)
+                data = client_socket.recv(RECV_CHUNK)
                 if not data:
                     break  # clean FIN from peer
 
@@ -1244,58 +1211,116 @@ class TR4WServer:
                 logger.exception(f"Unexpected client handler error: {e}")
                 break
 
+    def _variable_frame_size(self, buffer: bytes, msg_id: int) -> Optional[int]:
+        """Total size (header + payload) of the variable-length frame at the
+        head of `buffer`, or None until its 6 header bytes have arrived.
+
+        A payload over MAX_WIRE_PAYLOAD is a protocol error, refused the moment
+        the length is known: the sender is disconnected (UnknownMessageError,
+        logged by handle_client) rather than the buffer being left holding bytes
+        that can never complete."""
+        if len(buffer) < SIZE_OF_WIRE_HEADER:
+            return None
+        _id, length = WIRE_HEADER.unpack_from(buffer)
+        if length > MAX_WIRE_PAYLOAD:
+            raise UnknownMessageError(
+                f"{MESSAGE_NAMES.get(msg_id, msg_id)} frame declares a payload "
+                f"of {length} bytes, over the {MAX_WIRE_PAYLOAD}-byte cap; "
+                f"protocol violation")
+        return SIZE_OF_WIRE_HEADER + length
+
     def process_buffer(self, client_socket: socket.socket, buffer: bytes,
                        peer: str = '?') -> bytes:
         """Process received data buffer and return remaining data.
 
+        A frame is consumed only when whole: a fixed message by its table
+        size, a QSO message by its 6-byte header (id, payload length).
+
+        A run of OFFLINE rows in one pass is ONE database transaction,
+        committed when the pass ends (or earlier, when anything else needs
+        the store); the rows' ACKs go out only after that commit (design 13.6
+        rule 11).
+
         `peer` is the sender's IP, used only for the DEBUG/TRACE log lines."""
-        while len(buffer) >= 2:
-            # NET_LOGINFO_MESSAGE is a 4-byte sentinel. Check it first because
-            # its low Word doesn't collide with any real message ID.
-            if len(buffer) >= 4:
-                dword = struct.unpack('<I', buffer[:4])[0]
-                if dword == NET_LOGINFO_MESSAGE:
-                    self._require_hello(client_socket, 'LOGINFO sentinel', peer)
-                    logger.debug(f"RX LOGINFO sentinel from {peer}")
-                    self.send_log_file_info(client_socket)
-                    buffer = buffer[4:]
-                    continue
+        run = _OfflineRun()
+        try:
+            while len(buffer) >= 2:
+                # NET_LOGINFO_MESSAGE is a 4-byte sentinel. Check it first because
+                # its low Word doesn't collide with any real message ID.
+                if len(buffer) >= 4:
+                    dword = struct.unpack('<I', buffer[:4])[0]
+                    if dword == NET_LOGINFO_MESSAGE:
+                        self._require_hello(client_socket, 'LOGINFO sentinel', peer)
+                        logger.debug(f"RX LOGINFO sentinel from {peer}")
+                        self.send_log_file_info(client_socket)
+                        buffer = buffer[4:]
+                        continue
 
-            msg_id = struct.unpack('<H', buffer[:2])[0]
-            msg_size = self.message_sizes.get(msg_id)
-            if msg_size is None or msg_size <= 0:
-                # First 32 bytes (was 16) — gives more context for diagnosing
-                # layout drift / mid-stream desync.
-                preview = buffer[:32].hex(' ')
-                raise UnknownMessageError(
-                    f"unknown or zero-size message ID {msg_id} (0x{msg_id:04x}); "
-                    f"buffer head: {preview}"
-                )
+                msg_id = struct.unpack('<H', buffer[:2])[0]
+                if msg_id in VARIABLE_MESSAGE_IDS:
+                    msg_size = self._variable_frame_size(buffer, msg_id)
+                    if msg_size is None:
+                        break  # Wait for the rest of the header
+                else:
+                    msg_size = self.message_sizes.get(msg_id)
+                    if msg_size is None or msg_size <= 0:
+                        # First 32 bytes (was 16) — gives more context for
+                        # diagnosing layout drift / mid-stream desync.
+                        preview = buffer[:32].hex(' ')
+                        retired = RETIRED_QSO_IDS.get(msg_id)
+                        why = (f"retired protocol 4 {retired} message "
+                               f"(this server speaks protocol {NET_PROTOCOL_VERSION})"
+                               if retired else "unknown or zero-size message")
+                        raise UnknownMessageError(
+                            f"{why} ID {msg_id} (0x{msg_id:04x}); "
+                            f"buffer head: {preview}"
+                        )
 
-            if len(buffer) < msg_size:
-                break  # Wait for more data
+                if len(buffer) < msg_size:
+                    break  # Wait for more data
 
-            # Network protocol 2: nothing but HELLO until a HELLO has been seen.
-            if msg_id != NET_HELLO_ID:
-                self._require_hello(client_socket,
-                                    MESSAGE_NAMES.get(msg_id, str(msg_id)), peer)
+                # Network protocol 2: nothing but HELLO until a HELLO has been seen.
+                if msg_id != NET_HELLO_ID:
+                    self._require_hello(client_socket,
+                                        MESSAGE_NAMES.get(msg_id, str(msg_id)), peer)
 
-            # DEBUG: one line per inbound message — what and from where.
-            # The full byte dump is TRACE-only, gated by TRACE RX below.
-            logger.debug(f"RX {MESSAGE_NAMES.get(msg_id, '?')} "
-                         f"(0x{msg_id:04x}) from {peer} {msg_size}B")
-            if self.trace_rx:
-                logger.trace(f"  frame id={msg_id} (0x{msg_id:04x}) size={msg_size}")
+                # DEBUG: one line per inbound message — what and from where.
+                # The full byte dump is TRACE-only, gated by TRACE RX below.
+                logger.debug(f"RX {MESSAGE_NAMES.get(msg_id, '?')} "
+                             f"(0x{msg_id:04x}) from {peer} {msg_size}B")
+                if self.trace_rx:
+                    logger.trace(f"  frame id={msg_id} (0x{msg_id:04x}) size={msg_size}")
 
-            message = buffer[:msg_size]
-            buffer = buffer[msg_size:]
-            self.process_message(client_socket, msg_id, message)
+                message = buffer[:msg_size]
+                buffer = buffer[msg_size:]
+                self.process_message(client_socket, msg_id, message, run)
+        finally:
+            self._finish_offline_run(client_socket, run)
 
         return buffer
 
-    def process_message(self, client_socket: socket.socket, msg_id: int, data: bytes):
-        """Process a complete message"""
+    def process_message(self, client_socket: socket.socket, msg_id: int, data: bytes,
+                        run: Optional['_OfflineRun'] = None):
+        """Process a complete message. `run` is the pass's held OFFLINE run
+        (process_buffer's); a caller that has none gets a run of its own,
+        finished before this returns."""
+        own_run = run is None
+        if own_run:
+            run = _OfflineRun()
         try:
+            self._dispatch_message(client_socket, msg_id, data, run)
+        finally:
+            if own_run:
+                self._finish_offline_run(client_socket, run)
+
+    def _dispatch_message(self, client_socket: socket.socket, msg_id: int,
+                          data: bytes, run: '_OfflineRun'):
+        try:
+            if msg_id != NET_WIRE_OFFLINE_ID and run.locked:
+                # Anything else that reads or writes the store, or relays, must
+                # see the held rows committed first.
+                self._finish_offline_run(client_socket, run)
+
             if msg_id == NET_HELLO_ID:
                 self._accept_hello(client_socket, data)
 
@@ -1319,35 +1344,14 @@ class TR4WServer:
             elif msg_id == NET_INTERCOMMESSAGE_ID:
                 self.broadcast_to_clients(client_socket, data, include_sender=True)
 
-            elif msg_id == NET_EDITEDQSO_ID:
-                self.broadcast_to_clients(client_socket, data, include_sender=False)
-                self.update_qso_in_log(data)
-                self._record_last_qso(client_socket, data, 'edit')
-                self.send_confirm_message(client_socket)
+            elif msg_id == NET_WIRE_EDIT_ID:
+                self._handle_wire_edit(client_socket, data)
 
-            elif msg_id == NET_OFFLINEQSO_ID:
-                # A QSO the log already holds is not stored again, but it is
-                # acknowledged: the sender asked, and is told the server has it.
-                if self.qso_in_log(data):
-                    logger.info("OFFLINEQSO already in the server log - not stored")
-                else:
-                    self.add_qso_to_log(data)
-                    self._record_last_qso(client_socket, data, 'offline')
-                self.send_confirm_message(client_socket)
+            elif msg_id == NET_WIRE_OFFLINE_ID:
+                self._handle_wire_offline(client_socket, data, run)
 
-            elif msg_id == NET_QSOINFO_ID:
-                # A QSO the log already holds is neither stored nor relayed: it
-                # reached the other stations when it first arrived, and each of
-                # them ignores a second copy anyway. (An edit, above, is always
-                # applied and relayed - it is the same change however often it
-                # is sent.)
-                if self.qso_in_log(data):
-                    logger.info("QSOINFO already in the server log - "
-                                "not stored, not relayed")
-                else:
-                    self.broadcast_to_clients(client_socket, data, include_sender=False)
-                    self.add_qso_to_log(data)
-                    self._record_last_qso(client_socket, data, 'new')
+            elif msg_id == NET_WIRE_QSO_ID:
+                self._handle_wire_new(client_socket, data)
 
             elif msg_id == NET_CLIENTSTATUS_ID:
                 self.update_client_status(client_socket, data)
@@ -1365,6 +1369,147 @@ class TR4WServer:
             raise  # the connection is closed by handle_client, not swallowed here
         except Exception as e:
             logger.error(f"Error processing message {msg_id}: {e}")
+
+    # ------------------------------------------------------------------
+    # QSO messages (protocol 5)
+    # ------------------------------------------------------------------
+
+    def _decode_wire_message(self, client_socket: socket.socket, data: bytes,
+                             what: str) -> Optional[List[str]]:
+        """The row in a QSO message, or None after logging why it was refused.
+
+        A row is refused -- logged, not stored, not relayed -- when its payload
+        is empty, is not UTF-8, is not one JSON object, holds a numeric value
+        that is not canonical digits, or carries a checksum that does not match
+        its values. The link is NOT dropped for any of these: one bad row is
+        not a framing error, and the frame itself was whole."""
+        peer = self._peer_name(client_socket)
+        payload = data[SIZE_OF_WIRE_HEADER:]
+        if len(payload) < 2:
+            logger.warning(f"{peer}: rejected a {what} row: the payload is "
+                           f"{len(payload)} byte(s)")
+            return None
+        try:
+            text = payload[1:].decode('utf-8')
+        except UnicodeDecodeError as e:
+            logger.warning(f"{peer}: rejected a {what} row: not UTF-8 ({e})")
+            return None
+        try:
+            return self.codec.decode_verified(text)
+        except wire.WireError as e:
+            logger.warning(f"{peer}: rejected a {what} row: {e}")
+            return None
+
+    def _sender_ordinal(self, client_socket: socket.socket) -> int:
+        """The station's computer id as the wire's sender byte (A=1 .. Z=26, 0
+        when it has none): taken from the ACCEPTED hello, never from what the
+        sender wrote in the frame."""
+        with self.clients_lock:
+            entry = self.clients.get(client_socket)
+            letter = entry.computer_id if entry else ''
+        return _computer_id_ordinal(letter)
+
+    def _relay_wire_message(self, sender: socket.socket, data: bytes):
+        """Send a QSO message to every OTHER station, byte for byte except the
+        sender byte, which is re-stamped from the accepted HELLO. The JSON is
+        relayed exactly as it arrived (it was verified, not rebuilt)."""
+        frame = bytearray(data)
+        frame[SIZE_OF_WIRE_HEADER] = self._sender_ordinal(sender)
+        self.broadcast_to_clients(sender, bytes(frame), include_sender=False)
+
+    def _handle_wire_new(self, client_socket: socket.socket, data: bytes):
+        """NEW: stored unless its guid is held; relayed only when stored."""
+        values = self._decode_wire_message(client_socket, data, 'new-QSO')
+        if values is None:
+            return
+        with self.log_lock:
+            result = self.store.insert_if_absent(values)
+        if result == serverstore.INSERT_STORED:
+            self._relay_wire_message(client_socket, data)
+            self._record_last_qso(client_socket, values, 'new')
+            logger.info(f"QSO added to log. Total: {self.get_qso_count()}")
+        elif result == serverstore.INSERT_DUPLICATE:
+            logger.info("NEW QSO already in the server log - not stored, not relayed")
+        else:
+            logger.warning(f"NEW QSO {result}: not stored, not relayed")
+
+    def _handle_wire_edit(self, client_socket: socket.socket, data: bytes):
+        """EDIT: the newest QSO with that guid is rewritten whole, then the edit
+        is relayed and acknowledged. An edit for a guid the log does not hold
+        stores nothing and is still relayed and acknowledged (design 6.4). A
+        database failure relays and acknowledges nothing: the change is not
+        durable."""
+        values = self._decode_wire_message(client_socket, data, 'edited-QSO')
+        if values is None:
+            return
+        with self.log_lock:
+            ok = self.store.update_newest(values)
+        if not ok:
+            logger.warning("EDIT not stored (database failure): not relayed, "
+                           "not acknowledged")
+            return
+        self._relay_wire_message(client_socket, data)
+        self._record_last_qso(client_socket, values, 'edit')
+        self.send_confirm_message(client_socket)
+
+    def _handle_wire_offline(self, client_socket: socket.socket, data: bytes,
+                             run: '_OfflineRun'):
+        """OFFLINE: stored (unless its guid is held) and NEVER relayed. The row
+        joins the pass's held run; its ACK is owed, and sent by
+        _finish_offline_run once the run is committed. A refused row is not
+        acknowledged."""
+        values = self._decode_wire_message(client_socket, data, 'offline-QSO')
+        if values is None or run.failed:
+            return
+        if not run.locked:
+            self.log_lock.acquire()
+            run.locked = True
+            try:
+                self.store.hold()
+            except sqlite3.Error as e:
+                logger.error(f"cannot begin a held run: {e}")
+                run.failed = True
+                return
+        result = self.store.insert_if_absent(values)
+        if result == serverstore.INSERT_STORED:
+            run.acks += 1
+            self._record_last_qso(client_socket, values, 'offline')
+        elif result == serverstore.INSERT_DUPLICATE:
+            # Not stored again, but acknowledged: the sender asked, and is told
+            # the server has it.
+            run.acks += 1
+            logger.info("OFFLINE QSO already in the server log - not stored")
+        elif result == serverstore.INSERT_FAILED:
+            # The store rolled the WHOLE run back and ended the hold: nothing
+            # in it is durable, so nothing in it is acknowledged.
+            run.failed = True
+        else:
+            logger.warning(f"OFFLINE QSO {result}: not stored, not acknowledged")
+
+    def _finish_offline_run(self, client_socket: socket.socket, run: '_OfflineRun'):
+        """Commit the held run, then (only if it committed) acknowledge its
+        rows. Releases log_lock. Leaves `run` empty. Never raises."""
+        if not run.locked:
+            return
+        ok = not run.failed
+        acks = run.acks
+        run.locked = False
+        run.acks = 0
+        run.failed = False
+        try:
+            if not self.store.release():
+                ok = False
+        except Exception as e:
+            logger.error(f"cannot commit the held run: {e}")
+            ok = False
+        finally:
+            self.log_lock.release()
+        if not ok:
+            if acks:
+                logger.error(f"{acks} OFFLINE QSO(s) not acknowledged: not durable")
+            return
+        for _ in range(acks):
+            self.send_confirm_message(client_socket)
 
     def _require_hello(self, client_socket: socket.socket, what: str, peer: str):
         """Network protocol 2: the first message on a connection must be a HELLO.
@@ -1438,6 +1583,7 @@ class TR4WServer:
                       if s is not client_socket]
         logger.info(f"station {chr(ord('A') + computer_id - 1)} hello: protocol "
                     f"{protocol}, version {version_text}, contest \"{contest_text}\"")
+        self._note_contest(contest_text)
 
         dead: List[socket.socket] = []
         for other_socket, other_seen, other_hello in others:
@@ -1519,148 +1665,29 @@ class TR4WServer:
 
     def send_log_file_info(self, client_socket: socket.socket):
         """Send TLogFileInformation to client (called on connect and on each
-        4-byte NET_LOGINFO_MESSAGE sentinel from a client)."""
+        4-byte NET_LOGINFO_MESSAGE sentinel from a client).
+
+        Protocol 5: the whole-log CRC32, the file size and the contest byte are
+        gone with the 376-byte file. li_server_log_size now carries the
+        server's ROW COUNT; every other field is 0 (the packet keeps its 19
+        bytes and its id so a station's framing is unchanged)."""
         info = TLogFileInformation()
-        info.li_sever_crc32 = self.calculate_log_crc32()
-        info.li_server_log_size = self.get_log_size()
-        info.li_contest = self.get_contest_type()
-        # li_local_crc32 / li_local_log_size remain 0 — Delphi side reads
-        # them only on the client; the server never populates them.
+        info.li_server_log_size = self.get_qso_count()
 
         if self._safe_sendall(client_socket, info.pack()):
             self.bytes_sent += SIZE_OF_LOG_FILE_INFORMATION
 
-    def get_contest_type(self) -> int:
-        """Read ceContest from the first QSO in the log. Matches Delphi
-        SendLogFileInformation (tr4wserverUnit.pas:778-781) — empty log
-        returns DUMMYCONTEST, otherwise the ContestType byte from the
-        first record.
-
-        Called from send_log_file_info on every client connect and on
-        every NET_LOGINFO_MESSAGE sentinel. One small read per call;
-        not cached because the log can grow between calls and we want
-        a freshly-inserted first QSO to be visible immediately."""
-        try:
-            with open(self.log_file_path, 'rb') as f:
-                f.seek(self.log_record_size)  # skip header
-                rec = f.read(self.log_record_size)
-            if len(rec) >= CE_CONTEST_OFFSET + 1:
-                return rec[CE_CONTEST_OFFSET]
-        except OSError as e:
-            logger.warning(f"get_contest_type: {e}")
-        return DUMMYCONTEST
-
-    @staticmethod
-    def _qso_key(qso_data: bytes):
-        """(ceQSOID1, ceQSOID2) of a ContestExchange record, or None for the
-        pair (0, 0), which is what a QSO that did not go through the network
-        path carries and so identifies nothing."""
-        id1, id2 = struct.unpack('<II', qso_data[8:16])
-        if id1 == 0 and id2 == 0:
-            return None
-        return (id1, id2)
-
-    def _sync_qso_ids(self):
-        """Rebuild the set of held pairs from the log file unless the file is
-        the size the set was built from. Caller holds log_lock."""
-        size = os.path.getsize(self.log_file_path)
-        if self._qso_ids_size == size:
+    def _note_contest(self, contest: str):
+        """Keep the contest the FIRST accepted station announced in the store's
+        meta (`contest`, design 13.7 ruling 4). The server holds one contest; a
+        client compares it at catch-up. Never overwritten while set, and an
+        empty announcement (a station with no contest open) sets nothing."""
+        if not contest:
             return
-        ids = set()
-        with open(self.log_file_path, 'rb') as f:
-            f.seek(self.log_record_size)  # the header slot
-            while True:
-                record = f.read(self.log_record_size)
-                if len(record) < self.log_record_size:
-                    break
-                key = self._qso_key(record)
-                if key is not None:
-                    ids.add(key)
-        self._qso_ids = ids
-        self._qso_ids_size = size
-
-    def qso_in_log(self, data: bytes) -> bool:
-        """Does the log already hold the QSO in this TNetQSOInformation packet
-        (same ceQSOID1 and ceQSOID2)? A station that was disconnected sends
-        again what it logged meanwhile, and one that crashed sends some twice.
-        False for the pair (0, 0), and when the log cannot be read."""
         with self.log_lock:
-            try:
-                key = self._qso_key(data[2:2 + self.log_record_size])
-                if key is None:
-                    return False
-                self._sync_qso_ids()
-                return key in self._qso_ids
-            except OSError as e:
-                logger.error(f"Cannot check the log for a duplicate QSO: {e}")
-                return False
-
-    def add_qso_to_log(self, data: bytes):
-        """Append the embedded ContestExchange to SERVERLOG.TRW.
-
-        Inbound `data` is a TNetQSOInformation packet: 2-byte qiID followed
-        by the ContestExchange record. We slice exactly log_record_size bytes."""
-        with self.log_lock:
-            try:
-                qso_data = data[2:2 + self.log_record_size]
-                size_before = os.path.getsize(self.log_file_path)
-                set_was_current = (self._qso_ids_size == size_before)
-
-                with open(self.log_file_path, 'ab') as f:
-                    f.write(qso_data)
-                    f.flush()
-                    os.fsync(f.fileno())
-
-                # Keep the set of held pairs in step, but only if it matched the
-                # file before this append; otherwise it is rebuilt when asked.
-                if set_was_current:
-                    key = self._qso_key(qso_data)
-                    if key is not None:
-                        self._qso_ids.add(key)
-                    self._qso_ids_size = os.path.getsize(self.log_file_path)
-
-                self.server_crc32_changed = True
-                logger.info(f"QSO added to log. Total: {self.get_qso_count()}")
-
-            except Exception as e:
-                logger.error(f"Error adding QSO to log: {e}")
-
-    def update_qso_in_log(self, data: bytes):
-        """Find a QSO by (ceQSOID1, ceQSOID2) and overwrite it in place.
-
-        ContestExchange field offsets used here: tSysTime[0..5], Band[6],
-        Mode[7], ceQSOID1[8..11], ceQSOID2[12..15]. These four fields are
-        tightly packed because ceQSOID1 (Cardinal) lands on a natural 4-byte
-        boundary under {$A8} — do not assume the same throughout the record."""
-        with self.log_lock:
-            try:
-                qso_data = data[2:2 + self.log_record_size]
-                qso_id1 = struct.unpack('<I', qso_data[8:12])[0]
-                qso_id2 = struct.unpack('<I', qso_data[12:16])[0]
-
-                with open(self.log_file_path, 'r+b') as f:
-                    file_size = os.path.getsize(self.log_file_path)
-                    pos = file_size - self.log_record_size
-
-                    while pos >= self.log_record_size:  # stop at the header slot
-                        f.seek(pos)
-                        existing = f.read(self.log_record_size)
-
-                        existing_id1 = struct.unpack('<I', existing[8:12])[0]
-                        existing_id2 = struct.unpack('<I', existing[12:16])[0]
-
-                        if existing_id1 == qso_id1 and existing_id2 == qso_id2:
-                            f.seek(pos)
-                            f.write(qso_data)
-                            f.flush()
-                            self.server_crc32_changed = True
-                            logger.info(f"QSO updated in log")
-                            return
-
-                        pos -= self.log_record_size
-
-            except Exception as e:
-                logger.error(f"Error updating QSO: {e}")
+            if not self.store.get_meta(META_CONTEST, ''):
+                if self.store.set_meta(META_CONTEST, contest):
+                    logger.info(f"Server contest is \"{contest}\"")
 
     def send_confirm_message(self, client_socket: socket.socket):
         """Send confirmation message to client"""
@@ -1785,34 +1812,27 @@ class TR4WServer:
             elif ss_type == SST_OPERATOR:
                 entry.operator = _cstring(data[35:46])
 
-    def _record_last_qso(self, sender: socket.socket, data: bytes, action: str):
+    def _record_last_qso(self, sender: socket.socket, values: List[str], action: str):
         """Snapshot the just-arrived QSO for the status display.
 
-        `data` is a TNetQSOInformation packet: 2-byte qiID followed by a
-        ContestExchange record. We pull just enough out of the CE to render
-        a one-line summary; the full record was already appended (or
-        overwritten) by the caller. Best-effort — if any field is malformed
-        we just don't update last_qso, the previous one stays visible."""
+        `values` is the decoded wire row (one string per column, in column
+        order). Best-effort: a value that does not read leaves the previous
+        last_qso in place."""
+        def column(name: str) -> str:
+            return values[self.codec.names.index(name)]
+
         try:
-            ce = data[2:2 + self.log_record_size]
-            if len(ce) < CE_CONTEST_OFFSET:
-                return
-            band_idx = ce[CE_BAND_OFFSET]
-            mode_idx = ce[CE_MODE_OFFSET]
-            freq_hz  = struct.unpack_from('<i', ce, CE_FREQ_OFFSET)[0]
-            # Pascal string[13] at offset 44: length byte then chars.
-            call_len = min(ce[CE_CALLSIGN_OFFSET], 13)
-            call_bytes = ce[CE_CALLSIGN_OFFSET + 1 : CE_CALLSIGN_OFFSET + 1 + call_len]
-            callsign = call_bytes.decode('ascii', errors='replace').strip()
-        except (IndexError, struct.error):
+            callsign = column('callsign').strip()
+            band_str = column('band')
+            mode_str = column('mode')
+            freq_text = column('freq_tx_hz')
+            freq_hz = int(freq_text) if freq_text else 0
+        except (ValueError, IndexError):
             return
 
         with self.clients_lock:
             entry = self.clients.get(sender)
             sender_id = entry.computer_id if entry else '?'
-
-        band_str = BAND_NAMES[band_idx] if 0 <= band_idx < len(BAND_NAMES) else f"?{band_idx}"
-        mode_str = MODE_NAMES[mode_idx] if 0 <= mode_idx < len(MODE_NAMES) else f"?{mode_idx}"
 
         # Atomic replace — readers (status display) always see either the
         # previous dict or this one, never a half-written mix.
@@ -1831,25 +1851,14 @@ class TR4WServer:
     # ------------------------------------------------------------------
 
     def _scan_log_for_serials(self):
-        """Walk SERVERLOG.TRW, find the max NumberSent across all records,
-        seed self.next_serial = max + 1. Equivalent to the Delphi
-        ScanLogForSerialsNumbers (tr4wserverUnit.pas:1084). No-op if the
-        log is empty or the field is unreadable for any reason — the
-        counter stays at its current value so we never go backwards."""
-        max_sent = 0
+        """Find the max serial_sent across the log, seed self.next_serial =
+        max + 1. Equivalent to the Delphi ScanLogForSerialsNumbers
+        (tr4wserverUnit.pas:1084). If the log cannot be read the counter stays
+        at its current value so we never go backwards."""
         try:
-            with self.log_lock, open(self.log_file_path, 'rb') as f:
-                f.seek(self.log_record_size)  # skip the header record
-                while True:
-                    rec = f.read(self.log_record_size)
-                    if len(rec) < self.log_record_size:
-                        break
-                    n = struct.unpack_from(
-                        '<i', rec, CE_NUMBER_SENT_OFFSET
-                    )[0]
-                    if n > max_sent:
-                        max_sent = n
-        except OSError as e:
+            with self.log_lock:
+                max_sent = self.store.max_number_sent()
+        except sqlite3.Error as e:
             logger.warning(f"Serial-number scan failed: {e}; next_serial unchanged")
             return
         with self.clients_lock:
@@ -1956,7 +1965,7 @@ class TR4WServer:
             self._update_serial_numbers_status(client_socket, msg.sm_param)
 
         elif msg.sm_message == SM_CLEARALLLOGS_MESSAGE:
-            if self.clear_server_log():
+            if self.clear_server_log(client_socket):
                 self.broadcast_to_clients(client_socket, data, include_sender=True)
                 # Delphi ClearServerLog re-runs ScanLogForSerialsNumbers
                 # (tr4wserverUnit.pas:796) — match that here.
@@ -1964,11 +1973,17 @@ class TR4WServer:
                     self._scan_log_for_serials()
 
         elif msg.sm_message == SM_CLEAR_DUPESHEET_MESSAGE:
-            # Set clear dupesheet bit in all QSOs
+            # Set the clear-dupe-sheet flag in every QSO (design 13.6 rule 13)
+            with self.log_lock:
+                changed = self.store.clear_flags(serverstore.ACTION_SET_CLEAR_DUPESHEET)
+            logger.info(f"Clear dupesheet: {'flags set' if changed else 'nothing changed'}")
             self.broadcast_to_clients(client_socket, data, include_sender=True)
 
         elif msg.sm_message == SM_CLEAR_MULTSHEET_MESSAGE:
-            # Clear mult flags in all QSOs
+            # Clear the multiplier flags in every QSO (design 13.6 rule 13)
+            with self.log_lock:
+                changed = self.store.clear_flags(serverstore.ACTION_CLEAR_MULTS)
+            logger.info(f"Clear mults: {'flags cleared' if changed else 'nothing changed'}")
             self.broadcast_to_clients(client_socket, data, include_sender=True)
 
         elif msg.sm_message == SM_SERVERLOG_CHANGED_MESSAGE:
@@ -1977,18 +1992,43 @@ class TR4WServer:
         elif msg.sm_message == SM_GETSTATUS_MESSAGE:
             self.broadcast_to_clients(client_socket, data, include_sender=False)
 
-    def clear_server_log(self) -> bool:
-        """Clear the server log (keep header only)"""
+    def _backup_path(self) -> str:
+        """A dated, unused name for a backup of the server log, beside it:
+        SERVERLOG-backup-YYYYMMDD-HHMMSS.tr4wsrv (a counter on a collision)."""
+        stem, ext = os.path.splitext(self.log_file_path)
+        stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+        path = f"{stem}-backup-{stamp}{ext}"
+        n = 1
+        while os.path.exists(path):
+            n += 1
+            path = f"{stem}-backup-{stamp}-{n}{ext}"
+        return path
+
+    def clear_server_log(self, requester: Optional[socket.socket] = None) -> bool:
+        """Clear-all-logs: copy the database to a dated backup FIRST (design
+        D9), and clear only when the copy was made. An empty log is not backed
+        up (nothing to lose). The server's contest is reset to the one the
+        requesting station announced (or to none), so the next contest is not
+        refused by a stale one."""
         with self.log_lock:
             try:
-                with open(self.log_file_path, 'r+b') as f:
-                    f.seek(self.log_record_size)
-                    f.truncate()
-                self.server_crc32_changed = True
+                if self.store.count() > 0:
+                    backup = self._backup_path()
+                    self.store.backup(backup)
+                    logger.info(f"Server log backed up to {backup}")
+                if not self.store.clear():
+                    return False
+                contest = ''
+                if requester is not None:
+                    with self.clients_lock:
+                        entry = self.clients.get(requester)
+                        contest = entry.contest_id if entry else ''
+                self.store.set_meta(META_CONTEST, contest)
                 logger.info("Server log cleared")
                 return True
-            except Exception as e:
-                logger.error(f"Error clearing log: {e}")
+            except (sqlite3.Error, OSError) as e:
+                logger.error(f"Clear-all-logs refused, the log is untouched: "
+                             f"the backup could not be made: {e}")
                 return False
 
     def send_disconnect_message(self, computer_id: str):
@@ -2063,6 +2103,15 @@ class TR4WServer:
             self._resolver.shutdown(wait=False)
         except Exception:
             pass
+
+        # Last: a handler thread may still be mid-message; log_lock makes the
+        # close wait for it (a held run is committed by close()).
+        if self.store is not None:
+            with self.log_lock:
+                try:
+                    self.store.close()
+                except sqlite3.Error as e:
+                    logger.error(f"closing the server log: {e}")
 
         logger.info("Server stopped")
 
@@ -2275,10 +2324,11 @@ def main():
 
     try:
         server = TR4WServer(config_path)
-    except RuntimeError as e:
-        # init_log_file refused because of an on-disk size mismatch — a clear
-        # operator-actionable error. Re-raised here so systemd's exit code is
-        # nonzero and the message lands in journalctl.
+    except (RuntimeError, serverstore.ServerStoreError, wire.WireError, OSError) as e:
+        # init_log_file refused the log file (not ours, wrong version, damaged)
+        # or the column table could not be read — a clear operator-actionable
+        # error. Reported here so systemd's exit code is nonzero and the
+        # message lands in journalctl.
         logger.critical(str(e))
         sys.exit(2)
 

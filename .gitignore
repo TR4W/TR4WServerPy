@@ -1,5 +1,8 @@
 # Generated files
 SERVERLOG.TRW
+SERVERLOG*.tr4wsrv
+SERVERLOG*.tr4wsrv-wal
+SERVERLOG*.tr4wsrv-shm
 # Per-developer runtime config. *.ini is ignored so a local tr4wserver.ini is
 # never clobbered by git; the tracked template is tr4wserver.ini.sample.
 *.ini

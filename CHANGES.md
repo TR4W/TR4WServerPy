@@ -15,6 +15,23 @@
 
 ### Unreleased — NY4I
 
+#### Network protocol 5: the QSO is a JSON row, the log is SQLite (`tr4wserver.py`, `wire.py`, `serverstore.py`, `wire_columns.json`)
+
+TR4W issues 300 and 341, design `docs/TR4WSERVER_SQLITE_DESIGN.md` sections 13.1, 13.6 and 13.7 in the TR4W repository (W3 and W5 together). **No backward compatibility: a protocol-4 TR4W is refused with `SM_PROTOCOL_MISMATCH` (parameter 5) and logged, and the old log file is ignored.**
+
+- **`NET_PROTOCOL_VERSION` is 5.** The HELLO is unchanged (a fixed 70 bytes, parsed first), so a protocol-4 station is still refused readably.
+- **Three variable-length QSO messages**, ids `NET_WIRE_QSO_ID` 1041, `NET_WIRE_EDIT_ID` 1051, `NET_WIRE_OFFLINE_ID` 1057: 2-byte LE id, 4-byte LE payload length, payload = 1 sender byte + UTF-8 JSON (defaults omitted, member `k` the record CRC-32 as hex). Payload cap 60000; larger disconnects the sender with the reason logged. The server re-stamps the sender byte on relay from the accepted HELLO. Receive buffers are 131072 bytes (`MAX_CLIENT_BUFFER`) and a frame is consumed only when whole. The old 1040 / 1050 / 1055 are unknown ids: logged (`retired protocol 4 ...`) and the client disconnected, never left in the buffer.
+- **`wire.py` (new)**: the canonical stream, record checksum and JSON codec, with numeric validation as `serverstore` does it and NUL read as blank. `tests/test_wire.py` reproduces `golden_vectors.json` (made by the TR4W tree's `make_vectors.py`) byte for byte in both directions.
+- **The log is a `ServerStore` (`SERVERLOG.tr4wsrv`)**, not `SERVERLOG.TRW`. Deleted: `LOG RECORD SIZE`, the `CE_*` byte-offset readers (`_qso_key`, `_record_last_qso`, `get_contest_type`, the serial scan's `CE_NUMBER_SENT_OFFSET`), the whole-log CRC32, the `(ceQSOID1, ceQSOID2)` set and the 376-byte message size table entries. An existing `SERVERLOG.TRW` is reported once at startup and left in place (never read, never deleted).
+- **New** is stored and relayed; **edit** rewrites the newest row with the guid, is relayed and acknowledged (also for a guid not held, which stores nothing); **offline** is stored, never relayed, and acknowledged only after the commit of its run (one transaction per pass); a duplicate guid is neither stored nor relayed (an offline duplicate is acknowledged). A row with a bad checksum, unparsable JSON or a non-canonical number is rejected and logged and the link is kept.
+- **Clear all logs** copies the database to `SERVERLOG-backup-<date>-<time>.tr4wsrv` first and refuses to clear when the copy fails (design D9); the server's contest is reset to the requesting station's. **Clear dupesheet / clear mults** now change the rows (`ServerStore.clear_flags`); before, the server only relayed them. The serial scan uses `max_number_sent`.
+- **The contest**: the first accepted HELLO's contest id is kept in the database's `meta` (`contest`) and sent in the sync header; the server judges no row.
+- **The sync port** streams `{"contest","rows","schema":5}` as a 4-byte-LE-length frame, then one 4-byte-LE-length JSON frame per row, from one `read_all` snapshot. The 19-byte log-info packet carries the row count in `liServerLogSize` (the checksum and contest fields are 0).
+- **`serverstore.py`** gained `get_meta`, `set_meta`, `backup` (SQLite online backup), and `release()` now returns False after a failed commit (the run is rolled back, nothing is acknowledged).
+- `TR4WServer(config, log_path=None)` takes the log's path; `log_lock` is now an `RLock` (a run of offline rows holds it from the first row to the commit).
+- Tests: `tests/test_wire.py`, `tests/test_server.py` (framing split at every byte, 30 back to back, oversize, old ids, bad checksum, the store wiring, the sync stream), `tests/test_serverstore_w3.py`. Run `python -I -m unittest discover -s tests` (the tests use Python 3.10 or newer).
+- Not touched here: `tools/netprobe` in the TR4W repository, which still speaks protocol 4.
+
 #### Network protocol 4 (`tr4wserver.py`)
 
 `NET_PROTOCOL_VERSION` is 4, to match TR4W from issue 300 (2026-11-13): the QSO record now also carries the licence year its SENDER sent (a boolean at byte 327 and a Word at 328, carved from the same reserved bytes), so a peer's row records the year the peer sent. The record is still 376 bytes and the packet 384; the server stores and relays the record whole, reads none of it, and needs no other change. The number moves because the two ends must be equal: **a TR4W built before that change (protocol 3) is refused by this server with `SM_PROTOCOL_MISMATCH` (parameter 4), and a protocol-4 TR4W is refused by a protocol-3 server.** An older `SERVERLOG.TRW` needs no conversion: the bytes it holds there are zero, which reads as "no year".
