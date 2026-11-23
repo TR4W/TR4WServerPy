@@ -46,7 +46,7 @@ class TestGoldenVectors(unittest.TestCase):
 
    def test_there_are_vectors(self):
       self.assertEqual(len(VECTORS['rows']), 14)
-      self.assertEqual(len(COLUMNS), 89)
+      self.assertEqual(len(COLUMNS), 91)
 
    def test_canonical_stream_and_crc(self):
       for v in VECTORS['rows']:

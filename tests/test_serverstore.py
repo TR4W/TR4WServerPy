@@ -68,8 +68,8 @@ class TestDataCopies(unittest.TestCase):
       self._same_as_tree('golden_vectors.json')
 
    def test_shapes(self):
-      self.assertEqual(len(COLUMNS), 89)
-      self.assertEqual(VECTORS['columns'], 89)
+      self.assertEqual(len(COLUMNS), 91)
+      self.assertEqual(VECTORS['columns'], 91)
       self.assertEqual(len(VECTORS['rows']), 14)
 
 
@@ -298,7 +298,7 @@ def build_reference_database(path, rows):
    conn.execute('PRAGMA journal_mode = WAL')
    conn.execute('PRAGMA application_id = %d' % 0x54523453)
    conn.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value)')
-   conn.execute("INSERT INTO meta VALUES ('schema_version', 1)")
+   conn.execute("INSERT INTO meta VALUES ('schema_version', 2)")
    conn.execute(reference_create_table(COLUMNS))
    conn.execute('CREATE INDEX idx_qso_guid ON qso(guid)')
    marks = ','.join('?' * len(COLUMNS))

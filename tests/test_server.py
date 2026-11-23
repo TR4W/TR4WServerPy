@@ -506,8 +506,8 @@ class TestHelloAndContest(ServerCase):
                                    b'5.0.99', contest.encode('ascii'))
       return self.feed(station, data)
 
-   def test_the_version_is_5(self):
-      self.assertEqual(srv.NET_PROTOCOL_VERSION, 5)
+   def test_the_version_is_6(self):
+      self.assertEqual(srv.NET_PROTOCOL_VERSION, 6)
 
    def test_a_protocol_4_client_is_refused_and_logged(self):
       c = self.station('C', hello=False)
@@ -520,7 +520,7 @@ class TestHelloAndContest(ServerCase):
       data = c.received()
       msg = struct.unpack('<HHi', data[-8:])
       self.assertEqual(msg, (srv.NET_SERVERMESSAGE_ID,
-                             srv.SM_PROTOCOL_MISMATCH_MESSAGE, 5))
+                             srv.SM_PROTOCOL_MISMATCH_MESSAGE, 6))
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST, ''), '')
 
    def test_a_protocol_4_client_through_handle_client_is_dropped(self):
@@ -537,24 +537,24 @@ class TestHelloAndContest(ServerCase):
    def test_the_first_accepted_hello_sets_the_contest_and_it_is_kept(self):
       c = self.station('C', hello=False)
       d = self.station('D', hello=False)
-      self.hello(c, 5, 3, 'ARRL-FD')
+      self.hello(c, 6, 3, 'ARRL-FD')
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST), 'ARRL-FD')
-      self.hello(d, 5, 4, 'CQ-WW-CW')
+      self.hello(d, 6, 4, 'CQ-WW-CW')
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST), 'ARRL-FD')
 
    def test_a_refused_id_does_not_set_the_contest(self):
       c = self.station('C', hello=False)
-      self.hello(c, 5, 1, 'ARRL-FD')     # id 1 is held by station A
+      self.hello(c, 6, 1, 'ARRL-FD')     # id 1 is held by station A
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST, ''), '')
 
    def test_a_hello_with_no_contest_sets_nothing(self):
       c = self.station('C', hello=False)
-      self.hello(c, 5, 3, '')
+      self.hello(c, 6, 3, '')
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST, ''), '')
 
    def test_the_contest_survives_a_restart(self):
       c = self.station('C', hello=False)
-      self.hello(c, 5, 3, 'ARRL-FD')
+      self.hello(c, 6, 3, 'ARRL-FD')
       self.server.store.close()
       again = serverstore.ServerStore(self.log_path, COLUMNS)
       self.addCleanup(again.close)
@@ -593,14 +593,14 @@ class TestServerMessages(ServerCase):
 
    def test_clear_all_forgets_the_contest_and_the_next_hello_records_the_new_one(self):
       c = self.station('C', hello=False)
-      self.hello(c, 5, 3, 'OLD-CONTEST')
+      self.hello(c, 6, 3, 'OLD-CONTEST')
       self.feed(self.a, new_frame(1))
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST), 'OLD-CONTEST')
       # Station C (whose HELLO named the old contest) asks for the clear: the
       # requester's old contest must NOT survive it.
       self.feed(c, self.message(srv.SM_CLEARALLLOGS_MESSAGE))
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST), '')
-      self.hello(c, 5, 3, 'NEW-CONTEST')
+      self.hello(c, 6, 3, 'NEW-CONTEST')
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST), 'NEW-CONTEST')
       self.assertIn(b'"contest":"NEW-CONTEST"', self.server._sync_header(0))
 
@@ -723,7 +723,7 @@ class TestLogInfoAndSync(ServerCase):
 
    def test_the_header_of_an_empty_log(self):
       header, rows = self.read_stream(self.sync())
-      self.assertEqual(header, {'contest': '', 'rows': 0, 'schema': 5})
+      self.assertEqual(header, {'contest': '', 'rows': 0, 'schema': 6})
       self.assertEqual(rows, [])
 
    def test_the_header_text_is_exactly_the_contract(self):
@@ -731,7 +731,7 @@ class TestLogInfoAndSync(ServerCase):
       data = self.sync()
       (length,) = srv.SYNC_FRAME.unpack_from(data)
       self.assertEqual(data[4:4 + length],
-                       b'{"contest":"ARRL-FD","rows":0,"schema":5}')
+                       b'{"contest":"ARRL-FD","rows":0,"schema":6}')
 
    def test_every_row_in_arrival_order_as_a_checked_json_frame(self):
       self.server.store.set_meta(srv.META_CONTEST, 'ARRL-FD')
@@ -739,7 +739,7 @@ class TestLogInfoAndSync(ServerCase):
       for values in sent:
          self.feed(self.a, frame(srv.NET_WIRE_QSO_ID, values))
       header, rows = self.read_stream(self.sync())
-      self.assertEqual(header, {'contest': 'ARRL-FD', 'rows': 20, 'schema': 5})
+      self.assertEqual(header, {'contest': 'ARRL-FD', 'rows': 20, 'schema': 6})
       self.assertEqual([CODEC.decode_verified(r) for r in rows], sent)
       # No sender byte: each row frame is the JSON object itself.
       self.assertTrue(all(r.startswith('{') for r in rows))

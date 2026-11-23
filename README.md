@@ -224,7 +224,7 @@ compatibility is the wire format the TR4W clients speak: the fixed-size records
 in `VC.pas` for everything but the QSO, and, since protocol 5, the QSO row
 described below.
 
-**This server speaks network protocol 5 (TR4W issues 300 and 341, 2026-11-22), and only that. There is no backward compatibility:** the QSO is no longer a 376-byte `ContestExchange`, so a protocol-4 TR4W is refused with `SM_PROTOCOL_MISMATCH` (the server's log names the protocol it spoke, and the station tells its operator which end to update), and protocol 4 and 5 stations cannot share a network. A 5.x station's
+**This server speaks network protocol 6 (TR4W issues 300, 341 and 361, 2026-11-23), and only that. There is no backward compatibility:** the QSO is no longer a 376-byte `ContestExchange`, so a protocol-4 TR4W is refused with `SM_PROTOCOL_MISMATCH` (the server's log names the protocol it spoke, and the station tells its operator which end to update), and protocol 4 and 5 stations cannot share a network. A 5.x station's
 first message is a `HELLO` (protocol version, computer id, program version and
 the id of the contest it is running); the server answers with its own, tells a
 newcomer what every other station announced, and relays any change. A TR4W

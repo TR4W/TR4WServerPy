@@ -160,7 +160,7 @@ SM_PROTOCOL_MISMATCH_MESSAGE = 8330
 # three QSO messages are variable length with new ids; the server's log is a
 # SQLite database; there is no backward compatibility.  A protocol 4 station is
 # refused with SM_PROTOCOL_MISMATCH like any other version.
-NET_PROTOCOL_VERSION = 5
+NET_PROTOCOL_VERSION = 6
 
 # A variable-length message: 2-byte LE id, 4-byte LE payload length, payload.
 # For the QSO messages the payload is 1 sender byte (the station's ordinal, which

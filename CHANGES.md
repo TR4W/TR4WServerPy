@@ -15,6 +15,12 @@
 
 ### Unreleased — NY4I
 
+#### Network protocol 6: two more wire columns (TR4W issue 361)
+
+- **`NET_PROTOCOL_VERSION` 5 → 6.** A TR4W built since the ALL JA change adds `my_prefecture` and `my_power_class` to the QSO row (91 columns, appended last). The record checksum covers every column in order, so a protocol 5 station and a protocol 6 server refuse each other at HELLO.
+- **`wire_columns.json` and the test copies** (`tests/data/columns.json`, `golden_vectors.json`) are the TR4W tree's `tr4w/test/wire/columns.json` and `golden_vectors.json` as of TR4W-D12 7d2737d7a.
+- **Store schema 2** (was 1), as in the in-tree server: a `.tr4wsrv` made with 89 columns is refused with a message naming the schema, never opened and never altered.
+
 #### Three parity fixes with the in-tree server (`tr4wserver.py`)
 
 - **Clear-all forgets the contest** (it kept the requester's old one, so a new contest's HELLO was never recorded): the next accepted HELLO records it in `meta` and in the sync header.
