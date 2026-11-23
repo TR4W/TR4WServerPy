@@ -603,7 +603,7 @@ class TR4WServer:
         self.config_file = config_file
         self.port = DEFAULT_PORT
         self.password = "TR4WSERVER"
-        self.allow_time_sync = True
+        self.allow_time_sync = False   # feature removed; kept only so an old ini loads
         self.serial_number_lockout = False
         self.log_level = logging.INFO  # overridden by LOG LEVEL in load_config
         # Raw-byte trace toggles. Set by TRACE RX / TRACE TX (INI) or
@@ -1335,8 +1335,11 @@ class TR4WServer:
                 self.broadcast_to_clients(client_socket, data, include_sender=False)
 
             elif msg_id == NET_TIMESYN_ID:
-                if self.allow_time_sync:
-                    self.broadcast_to_clients(client_socket, data, include_sender=False)
+                # REMOVED 2026-11-03 (TR4W): a station may not set another's
+                # clock. An older station still sends the 20-byte packet, so it
+                # is framed and SKIPPED here, never relayed (as the in-tree
+                # server does). ALLOW TIME SYNCHRONIZING is read and ignored.
+                logger.debug("time-sync packet from an older station skipped, not relayed")
 
             elif msg_id == NET_PARAMETER_ID:
                 self.broadcast_to_clients(client_socket, data, include_sender=False)
@@ -1384,6 +1387,10 @@ class TR4WServer:
         its values. The link is NOT dropped for any of these: one bad row is
         not a framing error, and the frame itself was whole."""
         peer = self._peer_name(client_socket)
+        if not self._has_accepted_hello(client_socket):
+            logger.warning(f"{peer}: a {what} row from a connection with no accepted "
+                           f"HELLO: refused, not stored, not relayed")
+            return None
         payload = data[SIZE_OF_WIRE_HEADER:]
         if len(payload) < 2:
             logger.warning(f"{peer}: rejected a {what} row: the payload is "
@@ -1409,6 +1416,15 @@ class TR4WServer:
             letter = entry.computer_id if entry else ''
         return _computer_id_ordinal(letter)
 
+    def _has_accepted_hello(self, client_socket: socket.socket) -> bool:
+        """True when this connection has an ACCEPTED HELLO. A station refused
+        for its computer id stays connected but unidentified; its QSO frames are
+        refused (same as the in-tree server): it is not a member of the network
+        and its sender byte could not be re-stamped."""
+        with self.clients_lock:
+            entry = self.clients.get(client_socket)
+            return bool(entry and entry.hello)
+
     def _relay_wire_message(self, sender: socket.socket, data: bytes):
         """Send a QSO message to every OTHER station, byte for byte except the
         sender byte, which is re-stamped from the accepted HELLO. The JSON is
@@ -1418,7 +1434,9 @@ class TR4WServer:
         self.broadcast_to_clients(sender, bytes(frame), include_sender=False)
 
     def _handle_wire_new(self, client_socket: socket.socket, data: bytes):
-        """NEW: stored unless its guid is held; relayed only when stored."""
+        """NEW: stored unless its guid is held; relayed when stored, and also
+        when the database refused it (issue 314); not relayed when its guid is
+        already held or the row is not one of the log's schema."""
         values = self._decode_wire_message(client_socket, data, 'new-QSO')
         if values is None:
             return
@@ -1430,6 +1448,15 @@ class TR4WServer:
             logger.info(f"QSO added to log. Total: {self.get_qso_count()}")
         elif result == serverstore.INSERT_DUPLICATE:
             logger.info("NEW QSO already in the server log - not stored, not relayed")
+        elif result == serverstore.INSERT_FAILED:
+            # The disk refused it. STILL RELAYED (TR4W issue 314, and the
+            # in-tree server): no packet acknowledges a QSO, the sender marks
+            # it sent once written and never offers it again, so withholding
+            # it would only take it from the other stations' dupe and mult
+            # checks. The next station to link restocks this server.
+            self._relay_wire_message(client_socket, data)
+            logger.error("NEW QSO could not be stored (database failure): "
+                         "relayed anyway")
         else:
             logger.warning(f"NEW QSO {result}: not stored, not relayed")
 
@@ -2009,7 +2036,8 @@ class TR4WServer:
         D9), and clear only when the copy was made. An empty log is not backed
         up (nothing to lose). The server's contest is reset to the one the
         requesting station announced (or to none), so the next contest is not
-        refused by a stale one."""
+        refused by a stale one. The contest is FORGOTTEN with the rows (as the
+        in-tree server does): the next accepted HELLO records the new one."""
         with self.log_lock:
             try:
                 if self.store.count() > 0:
@@ -2018,12 +2046,9 @@ class TR4WServer:
                     logger.info(f"Server log backed up to {backup}")
                 if not self.store.clear():
                     return False
-                contest = ''
-                if requester is not None:
-                    with self.clients_lock:
-                        entry = self.clients.get(requester)
-                        contest = entry.contest_id if entry else ''
-                self.store.set_meta(META_CONTEST, contest)
+                # Forget the contest with the rows (as the in-tree server): the
+                # next accepted HELLO names the contest the log now holds.
+                self.store.set_meta(META_CONTEST, '')
                 logger.info("Server log cleared")
                 return True
             except (sqlite3.Error, OSError) as e:

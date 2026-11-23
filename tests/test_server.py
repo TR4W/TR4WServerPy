@@ -87,8 +87,15 @@ class Station:
       self.server_end, self.peer = socket.socketpair()
       self.peer.settimeout(0.2)
       self.letter = letter
+      # A station with a HELLO has an ACCEPTED one on file (the server refuses
+      # QSO frames from a connection without).
+      accepted = b''
+      if hello:
+         accepted = srv.HELLO_STRUCT.pack(srv.NET_HELLO_ID, srv.NET_PROTOCOL_VERSION,
+                                          ord(letter) - 64, 0, b'test', b'')
       entry = srv.ClientEntry(conn=self.server_end, ip_address='station-' + letter,
-                              hostname='x', computer_id=letter, hello_seen=hello)
+                              hostname='x', computer_id=letter, hello_seen=hello,
+                              hello=accepted)
       with server.clients_lock:
          server.clients[self.server_end] = entry
 
@@ -327,6 +334,22 @@ class TestNewAndEdit(ServerCase):
       self.assertEqual(len(self.stored()), 1)
       self.assertEqual(self.a.received(), b'')
 
+   def test_qso_frames_from_a_station_with_no_accepted_hello_are_refused(self):
+      # A station refused for its computer id stays connected but unidentified.
+      c = self.station('C', hello=False)
+      c.letter = ''
+      for kind in (srv.NET_WIRE_QSO_ID, srv.NET_WIRE_EDIT_ID, srv.NET_WIRE_OFFLINE_ID):
+         with self.assertLogs('TR4WSERVER', 'WARNING') as logs:
+            with self.server.clients_lock:
+               self.server.clients[c.server_end].hello_seen = True    # it did send a HELLO
+            left = self.feed(c, frame(kind, qso(1)))
+         self.assertEqual(left, b'')                                  # frame consumed, link kept
+         self.assertTrue(any('no accepted HELLO' in m for m in logs.output))
+      self.assertEqual(self.stored(), [])
+      self.assertEqual(self.a.received(), b'')
+      self.assertEqual(self.b.received(), b'')
+      self.assertEqual(self.acks(c.received()), [])
+
    def test_an_empty_guid_is_stored_every_time(self):
       self.feed(self.a, frame(srv.NET_WIRE_QSO_ID, qso(1, guid='')))
       self.feed(self.a, frame(srv.NET_WIRE_QSO_ID, qso(1, guid='')))
@@ -365,6 +388,16 @@ class TestNewAndEdit(ServerCase):
       self.server.store.update_newest = lambda values: False
       self.feed(self.a, edit_frame(1))
       self.assertEqual(self.b.received(), b'')
+      self.assertEqual(self.a.received(), b'')
+
+   def test_a_new_row_the_disk_refused_is_still_relayed(self):
+      # TR4W issue 314: no packet acknowledges a QSO, so withholding it would
+      # only take it from the other stations. Same as the in-tree server.
+      self.server.store.insert_if_absent = lambda values: serverstore.INSERT_FAILED
+      self.feed(self.a, new_frame(1))
+      got = split_frames(self.b.received())
+      self.assertEqual([g[0] for g in got], [srv.NET_WIRE_QSO_ID])
+      self.assertEqual(got[0][2], CODEC.encode(qso(1)))
       self.assertEqual(self.a.received(), b'')
 
    def test_the_status_display_reads_the_decoded_row(self):
@@ -532,6 +565,11 @@ class TestServerMessages(ServerCase):
    def message(self, which):
       return srv.TServerMessage(srv.NET_SERVERMESSAGE_ID, which, 0).pack()
 
+   def hello(self, station, protocol, computer_id, contest):
+      data = srv.HELLO_STRUCT.pack(srv.NET_HELLO_ID, protocol, computer_id, 0,
+                                   b'5.0.99', contest.encode('ascii'))
+      return self.feed(station, data)
+
    def column(self, name):
       i = NAMES.index(name)
       return [r[i] for r in self.stored()]
@@ -550,8 +588,31 @@ class TestServerMessages(ServerCase):
       copy = serverstore.ServerStore(os.path.join(self.tmp.name, backups[0]), COLUMNS)
       self.addCleanup(copy.close)
       self.assertEqual(copy.read_all(), before)
-      # The requester's contest (none announced here) replaces the old one.
+      # The contest is forgotten with the rows.
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST), '')
+
+   def test_clear_all_forgets_the_contest_and_the_next_hello_records_the_new_one(self):
+      c = self.station('C', hello=False)
+      self.hello(c, 5, 3, 'OLD-CONTEST')
+      self.feed(self.a, new_frame(1))
+      self.assertEqual(self.server.store.get_meta(srv.META_CONTEST), 'OLD-CONTEST')
+      # Station C (whose HELLO named the old contest) asks for the clear: the
+      # requester's old contest must NOT survive it.
+      self.feed(c, self.message(srv.SM_CLEARALLLOGS_MESSAGE))
+      self.assertEqual(self.server.store.get_meta(srv.META_CONTEST), '')
+      self.hello(c, 5, 3, 'NEW-CONTEST')
+      self.assertEqual(self.server.store.get_meta(srv.META_CONTEST), 'NEW-CONTEST')
+      self.assertIn(b'"contest":"NEW-CONTEST"', self.server._sync_header(0))
+
+   def test_a_time_sync_packet_is_framed_skipped_and_never_relayed(self):
+      sync = struct.pack('<H', srv.NET_TIMESYN_ID) + b'\x00' * 18
+      self.assertEqual(len(sync), 20)
+      self.assertFalse(self.server.allow_time_sync)      # off by default
+      for allow in (False, True):
+         self.server.allow_time_sync = allow     # the old ini key changes nothing
+         self.feed(self.a, sync + new_frame(10 + int(allow)))
+         got = split_frames(self.b.received())
+         self.assertEqual([g[0] for g in got], [srv.NET_WIRE_QSO_ID])    # only the row behind it
 
    def test_clear_all_is_broadcast_to_everyone(self):
       self.feed(self.a, new_frame(1))

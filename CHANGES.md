@@ -15,6 +15,16 @@
 
 ### Unreleased — NY4I
 
+#### Three parity fixes with the in-tree server (`tr4wserver.py`)
+
+- **Clear-all forgets the contest** (it kept the requester's old one, so a new contest's HELLO was never recorded): the next accepted HELLO records it in `meta` and in the sync header.
+- **A station with no accepted HELLO has its QSO frames refused** (not stored, not relayed, logged, the link kept). A station refused for its computer id stays connected and used to be able to push rows.
+- **Time sync is removed** (TR4W, 2026-11-03: a station may not set another's clock). `NET_TIMESYN` (1070, 20 bytes) is framed and skipped, never relayed; `ALLOW TIME SYNCHRONIZING` is read and ignored (default off).
+
+#### A NEW row the disk refused is still relayed (`tr4wserver.py`)
+
+Same as the in-tree server (TR4W issue 314): no packet acknowledges a QSO, so withholding one only takes it from the other stations. A duplicate guid and a row that is not of the log's schema are still not relayed. Test: `test_a_new_row_the_disk_refused_is_still_relayed`.
+
 #### Network protocol 5: the QSO is a JSON row, the log is SQLite (`tr4wserver.py`, `wire.py`, `serverstore.py`, `wire_columns.json`)
 
 TR4W issues 300 and 341, design `docs/TR4WSERVER_SQLITE_DESIGN.md` sections 13.1, 13.6 and 13.7 in the TR4W repository (W3 and W5 together). **No backward compatibility: a protocol-4 TR4W is refused with `SM_PROTOCOL_MISMATCH` (parameter 5) and logged, and the old log file is ignored.**
