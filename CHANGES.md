@@ -15,6 +15,10 @@
 
 ### Unreleased — NY4I
 
+#### A restarted station takes its computer id back from its own dead session
+
+The server learns a connection is dead only when it reads or writes on it, so a station restarted within minutes (or reaching the server through a tunnel) was refused its own id ("another station is already using it"). `_claim_computer_id` now treats a holder of the letter as a STALE SESSION OF THE SAME STATION when the peer address is equal and the host name, program version and contest do not disagree (a value one side lacks does not count). The old connection is shut down and removed through `remove_client`, exactly as a disconnect (INFO `Computer ID A taken over from the stale session of <ip>`), and the new claim is accepted. A different address is refused exactly as before. **Flap guard:** a second takeover of the same letter within `ID_TAKEOVER_FLAP_WINDOW` (30 s) is refused with a WARNING (`two stations on <ip> are using the same ID`), so two live stations sharing an address cannot evict each other for ever. The HELLO has no install id, so this is by address, not proof. Tests: `TestComputerIdTakeover`.
+
 #### Network protocol 6: two more wire columns (TR4W issue 361)
 
 - **`NET_PROTOCOL_VERSION` 5 → 6.** A TR4W built since the ALL JA change adds `my_prefecture` and `my_power_class` to the QSO row (91 columns, appended last). The record checksum covers every column in order, so a protocol 5 station and a protocol 6 server refuse each other at HELLO.

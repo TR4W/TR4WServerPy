@@ -561,6 +561,95 @@ class TestHelloAndContest(ServerCase):
       self.assertEqual(again.get_meta(srv.META_CONTEST), 'ARRL-FD')
 
 
+class TestComputerIdTakeover(ServerCase):
+   """A restarted station finds its own dead session holding its id."""
+
+   def setUp(self):
+      super().setUp()
+      with self.server.clients_lock:
+         e = self.server.clients[self.a.server_end]
+         e.ip_address, e.hostname, e.app_version = '10.0.0.5', 'x', '5.0.99'
+
+   def claimant(self, ip='10.0.0.5', hostname='x'):
+      c = self.station('C', hello=False)
+      c.letter = ''
+      with self.server.clients_lock:
+         e = self.server.clients[c.server_end]
+         e.ip_address, e.hostname = ip, hostname
+      return c
+
+   def hello(self, station, computer_id=1, version=b'5.0.99', contest=b'ARRL-FD'):
+      return self.feed(station, srv.HELLO_STRUCT.pack(
+         srv.NET_HELLO_ID, srv.NET_PROTOCOL_VERSION, computer_id, 0, version, contest))
+
+   def holder(self, letter='A'):
+      with self.server.clients_lock:
+         return [s for s, e in self.server.clients.items() if e.computer_id == letter]
+
+   def refused(self, station):
+      data = station.received()
+      return struct.pack('<HHi', srv.NET_SERVERMESSAGE_ID,
+                         srv.SM_COMPUTERID_IN_USE_MESSAGE, 1) in data
+
+   def test_the_same_address_takes_over_and_the_old_entry_is_gone(self):
+      c = self.claimant()
+      with self.assertLogs('TR4WSERVER', 'INFO') as logs:
+         self.hello(c)
+      self.assertEqual(self.holder(), [c.server_end])
+      with self.server.clients_lock:
+         self.assertNotIn(self.a.server_end, self.server.clients)
+      self.assertFalse(self.refused(c))
+      self.assertTrue(any('Computer ID A taken over from the stale session of 10.0.0.5'
+                          in m for m in logs.output))
+
+   def test_a_different_address_is_refused_as_before(self):
+      c = self.claimant(ip='10.0.0.6')
+      self.hello(c)
+      self.assertEqual(self.holder(), [self.a.server_end])
+      self.assertTrue(self.refused(c))
+
+   def test_a_second_takeover_within_the_window_is_refused(self):
+      c = self.claimant()
+      self.hello(c)
+      d = self.claimant()
+      with self.assertLogs('TR4WSERVER', 'WARNING') as logs:
+         self.hello(d)
+      self.assertEqual(self.holder(), [c.server_end])
+      self.assertTrue(self.refused(d))
+      self.assertTrue(any('two stations on 10.0.0.5' in m for m in logs.output))
+
+   def test_a_takeover_after_the_window_is_accepted(self):
+      c = self.claimant()
+      self.hello(c)
+      self.server._id_takeovers['A'] -= srv.ID_TAKEOVER_FLAP_WINDOW + 1
+      d = self.claimant()
+      self.hello(d)
+      self.assertEqual(self.holder(), [d.server_end])
+
+   def test_a_different_version_hostname_or_contest_is_another_station(self):
+      with self.server.clients_lock:
+         self.server.clients[self.a.server_end].contest_id = 'ARRL-FD'
+      for kwargs, hello_kwargs in (({}, {'version': b'5.0.98'}),
+                                   ({'hostname': 'other'}, {}),
+                                   ({}, {'contest': b'CQ-WW-CW'})):
+         c = self.claimant(**kwargs)
+         self.hello(c, **hello_kwargs)
+         self.assertEqual(self.holder(), [self.a.server_end], (kwargs, hello_kwargs))
+         self.assertTrue(self.refused(c))
+
+   def test_a_station_never_refuses_itself(self):
+      self.hello(self.a)
+      self.assertEqual(self.holder(), [self.a.server_end])
+      self.assertFalse(self.refused(self.a))
+      self.assertEqual(self.server._id_takeovers, {})
+
+   def test_an_id_out_of_range_is_refused_before_anything_else(self):
+      c = self.claimant()
+      self.hello(c, computer_id=27)
+      self.assertEqual(self.holder(), [self.a.server_end])
+      self.assertEqual(self.server._id_takeovers, {})
+
+
 class TestServerMessages(ServerCase):
    def message(self, which):
       return srv.TServerMessage(srv.NET_SERVERMESSAGE_ID, which, 0).pack()

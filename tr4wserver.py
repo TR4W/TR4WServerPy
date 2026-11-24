@@ -66,6 +66,13 @@ SOCKET_RECV_TIMEOUT      = 300   # 5 min — boots silent/dead clients
 SOCKET_SEND_TIMEOUT      = 30    # send blocked >30s ⇒ slow consumer, drop it
 HOSTNAME_LOOKUP_TIMEOUT  = 2     # bound on synchronous DNS during accept
 PASSWORD_RECV_TIMEOUT    = 10    # initial handshake — short, not 5 min
+# A computer id held by a stale session of the SAME station (same peer address,
+# host name, program version and contest) is taken over by the new connection.
+# If the same letter is taken over again within this many seconds, the two
+# "same" stations are really two live ones sharing an address (NAT, a tunnel
+# gateway): the later claim is refused as before, so they cannot evict each
+# other for ever.
+ID_TAKEOVER_FLAP_WINDOW  = 30
 HEARTBEAT_INTERVAL       = 60    # log a one-line stats heartbeat every minute
 DISPLAY_REFRESH_INTERVAL = 2     # interactive --display redraw cadence
 WEB_REFRESH_INTERVAL     = 2     # browser meta-refresh cadence for --web-port
@@ -643,6 +650,7 @@ class TR4WServer:
 
         self.clients: Dict[socket.socket, ClientEntry] = {}
         self.clients_lock = threading.Lock()
+        self._id_takeovers: Dict[str, float] = {}   # letter -> time.monotonic() of the last takeover
 
         self.server_socket: Optional[socket.socket] = None
         self.sync_socket: Optional[socket.socket] = None
@@ -1598,7 +1606,8 @@ class TR4WServer:
             if self._safe_sendall(client_socket, reply):
                 self.bytes_sent += len(reply)
 
-        if not self._claim_computer_id(client_socket, computer_id):
+        if not self._claim_computer_id(client_socket, computer_id,
+                                       version_text, contest_text):
             return
 
         accepted = bytes(data[:SIZE_OF_HELLO])
@@ -1745,7 +1754,30 @@ class TR4WServer:
             return
         self._claim_computer_id(client_socket, data[2])
 
-    def _claim_computer_id(self, client_socket: socket.socket, n: int) -> bool:
+    @staticmethod
+    def _same_station(claimant: ClientEntry, version: str, contest: str,
+                      holder: ClientEntry) -> bool:
+        """Is the claimant, as far as this server can tell, the same machine
+        as `holder` (a session that may have died without the server noticing)?
+
+        The peer address is the necessary condition. The host name, the
+        program version and the contest must then not DISAGREE; a value either
+        side does not have (the legacy NET_COMPUTERID path carries no version
+        or contest) does not count against it. Not a proof: the HELLO carries
+        no install id, so two stations behind one address that announce the
+        same version and contest are indistinguishable; ID_TAKEOVER_FLAP_WINDOW
+        is what keeps that from becoming a fight."""
+        if not claimant.ip_address or claimant.ip_address != holder.ip_address:
+            return False
+        for new, old in ((claimant.hostname, holder.hostname),
+                         (version, holder.app_version),
+                         (contest, holder.contest_id)):
+            if new and old and new != old:
+                return False
+        return True
+
+    def _claim_computer_id(self, client_socket: socket.socket, n: int,
+                           version: str = '', contest: str = '') -> bool:
         """May this station have computer id `n` (1..26)? True when it was
         recorded; False when refused, in which case the station has been told
         (SM_COMPUTERID_IN_USE) and is left UNIDENTIFIED but connected — the
@@ -1759,8 +1791,19 @@ class TR4WServer:
           is excluded, so a station that re-announces the id it already
           holds (or reclaims it after a reconnect) never refuses itself;
         - an id outside 1..26 would index a client's 26-row station table
-          out of range, so it is refused before uniqueness is asked."""
+          out of range, so it is refused before uniqueness is asked.
+
+        One exception to first come, first served: the server learns that a
+        connection is dead only when it reads or writes on it, so a station
+        that restarts within minutes finds its own previous session still
+        holding its id. When the holder is the SAME STATION (_same_station:
+        same peer address, nothing else disagreeing) it is a stale session:
+        it is closed through remove_client, exactly as a disconnect, and the
+        new claim is accepted. If that letter was already taken over within
+        ID_TAKEOVER_FLAP_WINDOW seconds, the claim is refused as usual and a
+        WARNING says two stations on one address use the same id."""
         refusal = None
+        stale = None
         with self.clients_lock:
             entry = self.clients.get(client_socket)
             if entry is None:
@@ -1771,11 +1814,34 @@ class TR4WServer:
                 letter = chr(ord('A') + n - 1)
                 for other_socket, other in self.clients.items():
                     if other_socket is not client_socket and other.computer_id == letter:
-                        refusal = f'already held by {other.ip_address}'
+                        if not self._same_station(entry, version, contest, other):
+                            refusal = f'already held by {other.ip_address}'
+                        else:
+                            last = self._id_takeovers.get(letter)
+                            if last is not None and time.monotonic() - last < ID_TAKEOVER_FLAP_WINDOW:
+                                refusal = (f'two stations on {other.ip_address} are using '
+                                           f'the same ID; it was already taken over '
+                                           f'within {ID_TAKEOVER_FLAP_WINDOW} s')
+                            else:
+                                stale = other_socket
+                                self._id_takeovers[letter] = time.monotonic()
+                                stale_ip = other.ip_address
                         break
-            if refusal is None:
+            if refusal is None and stale is None:
                 entry.computer_id = letter
                 peer = entry.ip_address
+        if stale is not None:
+            logger.info(f"Computer ID {letter} taken over from the stale session of {stale_ip}")
+            try:
+                # Wake the thread blocked reading the dead session; close()
+                # alone does not do that on every platform.
+                stale.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.remove_client(stale)
+            # The letter is free now (the takeover time is recorded, so a
+            # second holder appearing meanwhile cannot be taken over too).
+            return self._claim_computer_id(client_socket, n, version, contest)
         if refusal is not None:
             msg = TServerMessage(
                 sm_id=NET_SERVERMESSAGE_ID,
