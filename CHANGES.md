@@ -15,6 +15,15 @@
 
 ### Unreleased — NY4I
 
+#### Network protocol 7: the server confirms each row by name (TR4W issue 407)
+
+- **`NET_PROTOCOL_VERSION` 6 → 7** (the sync stream's `schema` too). Both ends must be 7.
+- **New reply message 1058** (`build_wire_reply`): 6-byte wire header, then the answered id (2 bytes LE: 1041, 1051 or 1057), one outcome byte (1 stored, 2 already held, 3 not stored) and the guid in UTF-8. Every new, edited and offline message from an accepted station with a readable guid gets exactly one, to its sender only. A row refused for its checksum or a number is answered "not stored"; a payload that is not one JSON object gets none.
+- **The 8300 message is removed.** A station marks a row sent only on the reply.
+- An offline run's replies go after the commit; if it failed, every one says "not stored" (before, nothing was sent).
+- A new row the disk refuses is still relayed and is answered "not stored", so its sender offers it again.
+- An edit for a guid the log does not hold is still relayed and answered "stored" (nothing is stored); a failed edit is not relayed and is answered "not stored".
+
 #### A restarted station takes its computer id back from its own dead session
 
 The server learns a connection is dead only when it reads or writes on it, so a station restarted within minutes (or reaching the server through a tunnel) was refused its own id ("another station is already using it"). `_claim_computer_id` now treats a holder of the letter as a STALE SESSION OF THE SAME STATION when the peer address is equal and the host name, program version and contest do not disagree (a value one side lacks does not count). The old connection is shut down and removed through `remove_client`, exactly as a disconnect (INFO `Computer ID A taken over from the stale session of <ip>`), and the new claim is accepted. A different address is refused exactly as before. **Flap guard:** a second takeover of the same letter within `ID_TAKEOVER_FLAP_WINDOW` (30 s) is refused with a WARNING (`two stations on <ip> are using the same ID`), so two live stations sharing an address cannot evict each other for ever. The HELLO has no install id, so this is by address, not proof. Tests: `TestComputerIdTakeover`.

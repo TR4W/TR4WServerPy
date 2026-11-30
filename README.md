@@ -224,7 +224,7 @@ compatibility is the wire format the TR4W clients speak: the fixed-size records
 in `VC.pas` for everything but the QSO, and, since protocol 5, the QSO row
 described below.
 
-**This server speaks network protocol 6 (TR4W issues 300, 341 and 361, 2026-11-23), and only that. There is no backward compatibility:** the QSO is no longer a 376-byte `ContestExchange`, so a protocol-4 TR4W is refused with `SM_PROTOCOL_MISMATCH` (the server's log names the protocol it spoke, and the station tells its operator which end to update), and protocol 4 and 5 stations cannot share a network. A 5.x station's
+**This server speaks network protocol 7 (TR4W issues 300, 341, 361 and 407, 2026-11-29), and only that. There is no backward compatibility:** the QSO is no longer a 376-byte `ContestExchange`, so a protocol-4 TR4W is refused with `SM_PROTOCOL_MISMATCH` (the server's log names the protocol it spoke, and the station tells its operator which end to update), and stations on different protocol versions cannot share a network. A 5.x station's
 first message is a `HELLO` (protocol version, computer id, program version and
 the id of the contest it is running); the server answers with its own, tells a
 newcomer what every other station announced, and relays any change. A TR4W
@@ -256,18 +256,25 @@ for byte against the golden vectors the TR4W tree's independent
 
 A row whose JSON does not parse, whose checksum does not match, or whose numeric
 column holds anything but canonical digits is **rejected**: logged, not stored,
-not relayed, not acknowledged, and the link is NOT dropped.
+not relayed, and the link is NOT dropped. If its guid can still be read it is
+answered "not stored".
+
+**The reply** (protocol 7, id `1058`, server to station only): the same 6-byte
+header, then the id of the message answered (2 bytes, little-endian), one outcome
+byte (1 stored, 2 already held, 3 not stored) and the row's guid in UTF-8. Every
+new, edited and offline message from an accepted station gets one, to its sender
+only. A station marks a row sent only on this reply.
 
 What the server does with a QSO:
 
-| message | stored | relayed to the other stations | acknowledged |
-|---------|--------|-------------------------------|--------------|
-| new | unless its `guid` is already held | only when it was stored | no |
-| edited | the newest row with that `guid` is rewritten whole | when the database accepted it (also for a `guid` not held, which stores nothing) | yes |
-| offline | unless its `guid` is already held; a run of them in one pass is one transaction | never | yes, after the commit, for a row stored or already held |
+| message | stored | relayed to the other stations | reply to the sender |
+|---------|--------|-------------------------------|---------------------|
+| new | unless its `guid` is already held | when it was stored, and when the disk refused it | stored, already held, or not stored |
+| edited | the newest row with that `guid` is rewritten whole | when the database accepted it (also for a `guid` not held, which stores nothing) | stored, or not stored when the database failed |
+| offline | unless its `guid` is already held; a run of them in one pass is one transaction | never | after the commit: stored or already held; not stored for the whole run if it failed |
 
 **The sync port** (`PORT + 1`) streams the log to a station that joins late: a
-header frame `{"contest":"<id>","rows":N,"schema":5}`, then N row frames, each a
+header frame `{"contest":"<id>","rows":N,"schema":7}`, then N row frames, each a
 4-byte little-endian length and the UTF-8 JSON row (no sender byte), in arrival
 order, all from one snapshot. `contest` is the contest id the first accepted
 station announced in its HELLO (kept in the database's `meta` table). The 19-byte

@@ -147,12 +147,17 @@ class ServerCase(unittest.TestCase):
    def guids(self):
       return [r[GUID_AT] for r in self.stored()]
 
-   def acks(self, data):
-      """Server messages RECEIVED_UPDATED_QSO in a byte string."""
-      msgs = [data[i:i + 8] for i in range(0, len(data), 8)]
-      return [m for m in msgs
-              if struct.unpack('<HHi', m)[:2] ==
-              (srv.NET_SERVERMESSAGE_ID, srv.SM_RECEIVED_UPDATED_QSO_MESSAGE)]
+   def replies(self, data):
+      """The reply frames in a byte string: [(answered id, outcome, guid)]."""
+      out = []
+      at = 0
+      while at < len(data):
+         msg_id, length = srv.WIRE_HEADER.unpack_from(data, at)
+         self.assertEqual(msg_id, srv.NET_WIRE_REPLY_ID)
+         kind, outcome = srv.WIRE_REPLY_HEAD.unpack_from(data, at + 6)
+         out.append((kind, outcome, data[at + 9:at + 6 + length].decode('utf-8')))
+         at += 6 + length
+      return out
 
 
 class TestFraming(ServerCase):
@@ -287,20 +292,23 @@ class TestRejectedRows(ServerCase):
       with self.assertLogs('TR4WSERVER', 'WARNING'):
          self.feed(self.a, self.mutated(1, lambda o: o.update(k='00000000')))
       self.assertEqual(self.b.received(), b'')
-      self.assertEqual(self.a.received(), b'')
+      self.assertEqual(self.replies(self.a.received()),
+                       [(srv.NET_WIRE_QSO_ID, srv.REPLY_NOT_STORED, '%032x' % 1)])
 
-   def test_a_bad_offline_row_is_not_acknowledged(self):
+   def test_an_unreadable_offline_row_is_not_answered(self):
       bad = frame(srv.NET_WIRE_OFFLINE_ID, None, text='nope')
       with self.assertLogs('TR4WSERVER', 'WARNING'):
          self.feed(self.a, bad + offline_frame(1))
-      self.assertEqual(len(self.acks(self.a.received())), 1)
+      self.assertEqual(self.replies(self.a.received()),
+                       [(srv.NET_WIRE_OFFLINE_ID, srv.REPLY_STORED, '%032x' % 1)])
 
 
 class TestNewAndEdit(ServerCase):
    def test_new_is_stored_and_relayed_to_the_others_only(self):
       self.feed(self.a, new_frame(1))
       self.assertEqual(self.guids(), ['%032x' % 1])
-      self.assertEqual(self.a.received(), b'')
+      self.assertEqual(self.replies(self.a.received()),
+                       [(srv.NET_WIRE_QSO_ID, srv.REPLY_STORED, '%032x' % 1)])
       got = split_frames(self.b.received())
       self.assertEqual(len(got), 1)
       self.assertEqual(got[0][0], srv.NET_WIRE_QSO_ID)
@@ -311,6 +319,7 @@ class TestNewAndEdit(ServerCase):
       self.feed(self.a, frame(srv.NET_WIRE_QSO_ID, qso(1), sender=0x63))
       got = split_frames(self.b.received())
       self.assertEqual(got[0][1], 1)    # station A
+      self.a.received()                 # A's own reply
       self.feed(self.b, frame(srv.NET_WIRE_QSO_ID, qso(2), sender=1))
       got = split_frames(self.a.received())
       self.assertEqual(got[0][1], 2)    # station B, whatever it wrote
@@ -348,7 +357,7 @@ class TestNewAndEdit(ServerCase):
       self.assertEqual(self.stored(), [])
       self.assertEqual(self.a.received(), b'')
       self.assertEqual(self.b.received(), b'')
-      self.assertEqual(self.acks(c.received()), [])
+      self.assertEqual(c.received(), b'')
 
    def test_an_empty_guid_is_stored_every_time(self):
       self.feed(self.a, frame(srv.NET_WIRE_QSO_ID, qso(1, guid='')))
@@ -362,7 +371,8 @@ class TestNewAndEdit(ServerCase):
       self.assertEqual(self.stored()[0][NAMES.index('callsign')], 'K1NEW')
       got = split_frames(self.b.received())
       self.assertEqual([g[0] for g in got], [srv.NET_WIRE_EDIT_ID])
-      self.assertEqual(len(self.acks(self.a.received())), 1)
+      self.assertEqual(self.replies(self.a.received())[-1],
+                       (srv.NET_WIRE_EDIT_ID, srv.REPLY_STORED, '%032x' % 1))
 
    def test_edit_is_a_whole_snapshot_an_omitted_field_is_its_default(self):
       self.feed(self.a, new_frame(1, rcvd_name='Bob'))
@@ -373,7 +383,8 @@ class TestNewAndEdit(ServerCase):
       self.feed(self.a, edit_frame(7))
       self.assertEqual(self.stored(), [])
       self.assertEqual(len(split_frames(self.b.received())), 1)
-      self.assertEqual(len(self.acks(self.a.received())), 1)
+      self.assertEqual(self.replies(self.a.received()),
+                       [(srv.NET_WIRE_EDIT_ID, srv.REPLY_STORED, '%032x' % 7)])
 
    def test_edit_changes_only_the_newest_copy(self):
       self.feed(self.a, frame(srv.NET_WIRE_QSO_ID, qso(1, guid='')))
@@ -385,20 +396,46 @@ class TestNewAndEdit(ServerCase):
    def test_an_edit_that_fails_in_the_database_is_not_relayed_or_acked(self):
       self.feed(self.a, new_frame(1))
       self.b.received()
+      self.a.received()
       self.server.store.update_newest = lambda values: False
       self.feed(self.a, edit_frame(1))
       self.assertEqual(self.b.received(), b'')
-      self.assertEqual(self.a.received(), b'')
+      self.assertEqual(self.replies(self.a.received()),
+                       [(srv.NET_WIRE_EDIT_ID, srv.REPLY_NOT_STORED, '%032x' % 1)])
 
    def test_a_new_row_the_disk_refused_is_still_relayed(self):
-      # TR4W issue 314: no packet acknowledges a QSO, so withholding it would
-      # only take it from the other stations. Same as the in-tree server.
+      # TR4W issue 314: withholding it would only take it from the other
+      # stations. Same as the in-tree server. Its sender keeps it owed.
       self.server.store.insert_if_absent = lambda values: serverstore.INSERT_FAILED
       self.feed(self.a, new_frame(1))
       got = split_frames(self.b.received())
       self.assertEqual([g[0] for g in got], [srv.NET_WIRE_QSO_ID])
       self.assertEqual(got[0][2], CODEC.encode(qso(1)))
-      self.assertEqual(self.a.received(), b'')
+      self.assertEqual(self.replies(self.a.received()),
+                       [(srv.NET_WIRE_QSO_ID, srv.REPLY_NOT_STORED, '%032x' % 1)])
+
+   def test_every_new_row_is_answered_by_name(self):
+      self.feed(self.a, new_frame(1) + new_frame(1) + new_frame(2))
+      self.assertEqual(self.replies(self.a.received()),
+                       [(srv.NET_WIRE_QSO_ID, srv.REPLY_STORED, '%032x' % 1),
+                        (srv.NET_WIRE_QSO_ID, srv.REPLY_ALREADY_HELD, '%032x' % 1),
+                        (srv.NET_WIRE_QSO_ID, srv.REPLY_STORED, '%032x' % 2)])
+
+   def test_a_bad_checksum_is_answered_not_stored_and_bad_json_not_at_all(self):
+      payload = b'\x01' + CODEC.encode(qso(1)).replace('K1ABC', 'K1ABD').encode()
+      bad = srv.WIRE_HEADER.pack(srv.NET_WIRE_QSO_ID, len(payload)) + payload
+      junk = srv.WIRE_HEADER.pack(srv.NET_WIRE_QSO_ID, 4) + b'\x01{{{'
+      self.feed(self.a, bad + junk)
+      self.assertEqual(self.stored(), [])
+      self.assertEqual(self.replies(self.a.received()),
+                       [(srv.NET_WIRE_QSO_ID, srv.REPLY_NOT_STORED, '%032x' % 1)])
+
+   def test_the_reply_frame_bytes(self):
+      # The same bytes uNetFraming.BuildWireReply makes.
+      self.assertEqual(srv.build_wire_reply(srv.NET_WIRE_EDIT_ID,
+                                            srv.REPLY_NOT_STORED, 'guid-9'),
+                       bytes([0x22, 0x04, 9, 0, 0, 0, 0x1B, 0x04, 3]) + b'guid-9')
+      self.assertIsNone(srv.build_wire_reply(srv.NET_WIRE_EDIT_ID, 1, ''))
 
    def test_the_status_display_reads_the_decoded_row(self):
       self.feed(self.a, new_frame(1, callsign='N0CALL'))
@@ -414,18 +451,20 @@ class TestOffline(ServerCase):
       self.feed(self.a, data)
       self.assertEqual(len(self.stored()), 5)
       self.assertEqual(self.b.received(), b'')
-      self.assertEqual(len(self.acks(self.a.received())), 5)
+      self.assertEqual(self.replies(self.a.received()),
+                       [(srv.NET_WIRE_OFFLINE_ID, srv.REPLY_STORED, '%032x' % n)
+                        for n in range(1, 6)])
 
    def test_the_ack_goes_out_only_after_the_commit(self):
       seen = []
-      real = self.server.send_confirm_message
+      real = self.server.send_wire_reply
 
-      def spy(sock):
+      def spy(*args):
          # read_all is a snapshot of what is COMMITTED.
          seen.append(len(self.server.store.read_all()))
-         real(sock)
+         real(*args)
 
-      self.server.send_confirm_message = spy
+      self.server.send_wire_reply = spy
       self.feed(self.a, b''.join(offline_frame(n) for n in range(1, 4)))
       self.assertEqual(seen, [3, 3, 3])
 
@@ -450,13 +489,16 @@ class TestOffline(ServerCase):
       self.a.received()
       self.feed(self.a, offline_frame(1))
       self.assertEqual(len(self.stored()), 1)
-      self.assertEqual(len(self.acks(self.a.received())), 1)
+      self.assertEqual(self.replies(self.a.received()),
+                       [(srv.NET_WIRE_OFFLINE_ID, srv.REPLY_ALREADY_HELD, '%032x' % 1)])
 
-   def test_a_commit_failure_acknowledges_nothing_and_stores_nothing(self):
+   def test_a_commit_failure_answers_every_row_not_stored(self):
       self.server.store.release = lambda: False
       with self.assertLogs('TR4WSERVER', 'ERROR'):
          self.feed(self.a, b''.join(offline_frame(n) for n in range(1, 4)))
-      self.assertEqual(self.a.received(), b'')
+      self.assertEqual(self.replies(self.a.received()),
+                       [(srv.NET_WIRE_OFFLINE_ID, srv.REPLY_NOT_STORED, '%032x' % n)
+                        for n in range(1, 4)])
 
    def test_a_database_failure_in_the_run_rolls_the_whole_run_back(self):
       real = self.server.store.insert_if_absent
@@ -472,7 +514,9 @@ class TestOffline(ServerCase):
       self.server.store.insert_if_absent = failing
       self.feed(self.a, b''.join(offline_frame(n) for n in range(1, 6)))
       self.assertEqual(self.stored(), [])
-      self.assertEqual(self.a.received(), b'')
+      self.assertEqual(self.replies(self.a.received()),
+                       [(srv.NET_WIRE_OFFLINE_ID, srv.REPLY_NOT_STORED, '%032x' % n)
+                        for n in range(1, 6)])
       self.assertEqual(len(calls), 3, 'rows after the failure are not attempted')
       # The store is usable again afterwards.
       self.server.store.insert_if_absent = real
@@ -495,7 +539,7 @@ class TestOffline(ServerCase):
       with self.assertRaises(srv.UnknownMessageError):
          self.feed(self.a, data)
       self.assertEqual(len(self.stored()), 1)
-      self.assertEqual(len(self.acks(self.a.received())), 1)
+      self.assertEqual(len(self.replies(self.a.received())), 1)
       self.assertTrue(self.server.log_lock.acquire(blocking=False))
       self.server.log_lock.release()
 
@@ -507,7 +551,7 @@ class TestHelloAndContest(ServerCase):
       return self.feed(station, data)
 
    def test_the_version_is_6(self):
-      self.assertEqual(srv.NET_PROTOCOL_VERSION, 6)
+      self.assertEqual(srv.NET_PROTOCOL_VERSION, 7)
 
    def test_a_protocol_4_client_is_refused_and_logged(self):
       c = self.station('C', hello=False)
@@ -520,7 +564,7 @@ class TestHelloAndContest(ServerCase):
       data = c.received()
       msg = struct.unpack('<HHi', data[-8:])
       self.assertEqual(msg, (srv.NET_SERVERMESSAGE_ID,
-                             srv.SM_PROTOCOL_MISMATCH_MESSAGE, 6))
+                             srv.SM_PROTOCOL_MISMATCH_MESSAGE, 7))
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST, ''), '')
 
    def test_a_protocol_4_client_through_handle_client_is_dropped(self):
@@ -537,24 +581,24 @@ class TestHelloAndContest(ServerCase):
    def test_the_first_accepted_hello_sets_the_contest_and_it_is_kept(self):
       c = self.station('C', hello=False)
       d = self.station('D', hello=False)
-      self.hello(c, 6, 3, 'ARRL-FD')
+      self.hello(c, 7, 3, 'ARRL-FD')
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST), 'ARRL-FD')
-      self.hello(d, 6, 4, 'CQ-WW-CW')
+      self.hello(d, 7, 4, 'CQ-WW-CW')
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST), 'ARRL-FD')
 
    def test_a_refused_id_does_not_set_the_contest(self):
       c = self.station('C', hello=False)
-      self.hello(c, 6, 1, 'ARRL-FD')     # id 1 is held by station A
+      self.hello(c, 7, 1, 'ARRL-FD')     # id 1 is held by station A
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST, ''), '')
 
    def test_a_hello_with_no_contest_sets_nothing(self):
       c = self.station('C', hello=False)
-      self.hello(c, 6, 3, '')
+      self.hello(c, 7, 3, '')
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST, ''), '')
 
    def test_the_contest_survives_a_restart(self):
       c = self.station('C', hello=False)
-      self.hello(c, 6, 3, 'ARRL-FD')
+      self.hello(c, 7, 3, 'ARRL-FD')
       self.server.store.close()
       again = serverstore.ServerStore(self.log_path, COLUMNS)
       self.addCleanup(again.close)
@@ -682,14 +726,14 @@ class TestServerMessages(ServerCase):
 
    def test_clear_all_forgets_the_contest_and_the_next_hello_records_the_new_one(self):
       c = self.station('C', hello=False)
-      self.hello(c, 6, 3, 'OLD-CONTEST')
+      self.hello(c, 7, 3, 'OLD-CONTEST')
       self.feed(self.a, new_frame(1))
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST), 'OLD-CONTEST')
       # Station C (whose HELLO named the old contest) asks for the clear: the
       # requester's old contest must NOT survive it.
       self.feed(c, self.message(srv.SM_CLEARALLLOGS_MESSAGE))
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST), '')
-      self.hello(c, 6, 3, 'NEW-CONTEST')
+      self.hello(c, 7, 3, 'NEW-CONTEST')
       self.assertEqual(self.server.store.get_meta(srv.META_CONTEST), 'NEW-CONTEST')
       self.assertIn(b'"contest":"NEW-CONTEST"', self.server._sync_header(0))
 
@@ -812,7 +856,7 @@ class TestLogInfoAndSync(ServerCase):
 
    def test_the_header_of_an_empty_log(self):
       header, rows = self.read_stream(self.sync())
-      self.assertEqual(header, {'contest': '', 'rows': 0, 'schema': 6})
+      self.assertEqual(header, {'contest': '', 'rows': 0, 'schema': 7})
       self.assertEqual(rows, [])
 
    def test_the_header_text_is_exactly_the_contract(self):
@@ -820,7 +864,7 @@ class TestLogInfoAndSync(ServerCase):
       data = self.sync()
       (length,) = srv.SYNC_FRAME.unpack_from(data)
       self.assertEqual(data[4:4 + length],
-                       b'{"contest":"ARRL-FD","rows":0,"schema":6}')
+                       b'{"contest":"ARRL-FD","rows":0,"schema":7}')
 
    def test_every_row_in_arrival_order_as_a_checked_json_frame(self):
       self.server.store.set_meta(srv.META_CONTEST, 'ARRL-FD')
@@ -828,7 +872,7 @@ class TestLogInfoAndSync(ServerCase):
       for values in sent:
          self.feed(self.a, frame(srv.NET_WIRE_QSO_ID, values))
       header, rows = self.read_stream(self.sync())
-      self.assertEqual(header, {'contest': 'ARRL-FD', 'rows': 20, 'schema': 6})
+      self.assertEqual(header, {'contest': 'ARRL-FD', 'rows': 20, 'schema': 7})
       self.assertEqual([CODEC.decode_verified(r) for r in rows], sent)
       # No sender byte: each row frame is the JSON object itself.
       self.assertTrue(all(r.startswith('{') for r in rows))

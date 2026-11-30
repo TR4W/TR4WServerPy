@@ -97,6 +97,9 @@ NET_NETWORKDXSPOT_ID = 1030
 NET_WIRE_QSO_ID = 1041
 NET_WIRE_EDIT_ID = 1051
 NET_WIRE_OFFLINE_ID = 1057
+# Protocol 7 (TR4W issue 407): the server's reply to one QSO, EDIT or OFFLINE
+# message, naming the row's guid and what became of it.  Server to station only.
+NET_WIRE_REPLY_ID = 1058
 NET_THIS_QTC_WAS_SEND_ID = 1056
 NET_TAKESERVERQSO_ID = 1060
 NET_TIMESYN_ID = 1070
@@ -119,6 +122,7 @@ MESSAGE_NAMES = {
     NET_WIRE_QSO_ID: 'WIRE_QSO',
     NET_WIRE_EDIT_ID: 'WIRE_EDIT',
     NET_WIRE_OFFLINE_ID: 'WIRE_OFFLINE',
+    NET_WIRE_REPLY_ID: 'WIRE_REPLY',
     NET_THIS_QTC_WAS_SEND_ID: 'THIS_QTC_WAS_SEND',
     NET_TAKESERVERQSO_ID: 'TAKESERVERQSO',
     NET_TIMESYN_ID: 'TIMESYN',
@@ -142,7 +146,8 @@ SM_DISCONECT_CLIENT_MESSAGE = 8260
 SM_GETSTATUS_MESSAGE = 8270
 SM_CLEAR_DUPESHEET_MESSAGE = 8280
 SM_CLEAR_MULTSHEET_MESSAGE = 8290
-SM_RECEIVED_UPDATED_QSO_MESSAGE = 8300
+# 8300 (RECEIVED_UPDATED_QSO) is retired with protocol 7: it named no QSO.  The
+# reply is NET_WIRE_REPLY_ID.  The number is not to be reused.
 SM_SERIAL_NUMBER_CHANGED = 8310
 # The server will not take this station's computer id. smParam is the id that
 # was refused, as the ordinal 1..26. Sent to the station that arrived second.
@@ -167,7 +172,10 @@ SM_PROTOCOL_MISMATCH_MESSAGE = 8330
 # three QSO messages are variable length with new ids; the server's log is a
 # SQLite database; there is no backward compatibility.  A protocol 4 station is
 # refused with SM_PROTOCOL_MISMATCH like any other version.
-NET_PROTOCOL_VERSION = 6
+# 7 (2026-11-29, TR4W issue 407): every QSO, EDIT and OFFLINE message with a
+# readable guid gets one reply naming the guid (NET_WIRE_REPLY_ID); a station
+# marks a row sent only on that reply.  The 8300 message is gone.
+NET_PROTOCOL_VERSION = 7
 
 # A variable-length message: 2-byte LE id, 4-byte LE payload length, payload.
 # For the QSO messages the payload is 1 sender byte (the station's ordinal, which
@@ -175,7 +183,24 @@ NET_PROTOCOL_VERSION = 6
 WIRE_HEADER = struct.Struct('<HI')
 SIZE_OF_WIRE_HEADER = WIRE_HEADER.size        # 6
 MAX_WIRE_PAYLOAD = 60000
-VARIABLE_MESSAGE_IDS = (NET_WIRE_QSO_ID, NET_WIRE_EDIT_ID, NET_WIRE_OFFLINE_ID)
+VARIABLE_MESSAGE_IDS = (NET_WIRE_QSO_ID, NET_WIRE_EDIT_ID, NET_WIRE_OFFLINE_ID,
+                        NET_WIRE_REPLY_ID)
+# The reply's payload (uNetFraming.BuildWireReply): the answered wire id (2 bytes
+# LE), one outcome byte, then the guid in UTF-8.
+WIRE_REPLY_HEAD = struct.Struct('<HB')
+REPLY_STORED = 1
+REPLY_ALREADY_HELD = 2
+REPLY_NOT_STORED = 3
+MAX_REPLY_GUID_BYTES = 100
+
+
+def build_wire_reply(answered_id, outcome, guid):
+   """The reply frame, or None when there is no guid a reply can name."""
+   raw = guid.encode('utf-8', errors='replace')
+   if not 1 <= len(raw) <= MAX_REPLY_GUID_BYTES:
+      return None
+   payload = WIRE_REPLY_HEAD.pack(answered_id, outcome) + raw
+   return WIRE_HEADER.pack(NET_WIRE_REPLY_ID, len(payload)) + payload
 # Protocol 4's fixed-size QSO ids: unknown now, but named in the log.
 RETIRED_QSO_IDS = {1040: 'QSOINFO', 1050: 'EDITEDQSO', 1055: 'OFFLINEQSO'}
 
@@ -267,13 +292,14 @@ class UnknownMessageError(Exception):
 class _OfflineRun:
     """One process_buffer pass's run of OFFLINE rows (design 13.6 rule 11).
     `locked`: this pass holds log_lock and the store's held transaction.
-    `acks`: rows stored or already held, to be acknowledged AFTER the commit.
-    `failed`: the database failed; the run was rolled back, nothing is acked."""
-    __slots__ = ('locked', 'acks', 'failed')
+    `replies`: (guid, outcome) owed, sent AFTER the commit.
+    `failed`: the database failed; the run was rolled back, every reply owed
+    says "not stored"."""
+    __slots__ = ('locked', 'replies', 'failed')
 
     def __init__(self):
         self.locked = False
-        self.acks = 0
+        self.replies = []
         self.failed = False
 
 
@@ -1364,6 +1390,9 @@ class TR4WServer:
             elif msg_id == NET_WIRE_QSO_ID:
                 self._handle_wire_new(client_socket, data)
 
+            elif msg_id == NET_WIRE_REPLY_ID:
+                logger.warning("a station sent a server reply message - skipped")
+
             elif msg_id == NET_CLIENTSTATUS_ID:
                 self.update_client_status(client_socket, data)
 
@@ -1386,7 +1415,7 @@ class TR4WServer:
     # ------------------------------------------------------------------
 
     def _decode_wire_message(self, client_socket: socket.socket, data: bytes,
-                             what: str) -> Optional[List[str]]:
+                             what: str, kind_id: int) -> Optional[List[str]]:
         """The row in a QSO message, or None after logging why it was refused.
 
         A row is refused -- logged, not stored, not relayed -- when its payload
@@ -1413,7 +1442,24 @@ class TR4WServer:
             return self.codec.decode_verified(text)
         except wire.WireError as e:
             logger.warning(f"{peer}: rejected a {what} row: {e}")
+            # When the row can still be named, its sender is told "not stored":
+            # silence would look like a dead link to it.
+            self.send_wire_reply(client_socket, kind_id, self._readable_guid(text),
+                                 REPLY_NOT_STORED)
             return None
+
+    def _readable_guid(self, text: str) -> str:
+        """The guid of a refused row, or '' when the payload is not one JSON
+        object holding a text guid."""
+        try:
+            obj = json.loads(text)
+        except (ValueError, RecursionError):
+            return ''
+        guid = obj.get('guid') if isinstance(obj, dict) else None
+        return guid if isinstance(guid, str) else ''
+
+    def _guid_of(self, values: List[str]) -> str:
+        return values[self.codec.names.index('guid')]
 
     def _sender_ordinal(self, client_socket: socket.socket) -> int:
         """The station's computer id as the wire's sender byte (A=1 .. Z=26, 0
@@ -1445,11 +1491,17 @@ class TR4WServer:
         """NEW: stored unless its guid is held; relayed when stored, and also
         when the database refused it (issue 314); not relayed when its guid is
         already held or the row is not one of the log's schema."""
-        values = self._decode_wire_message(client_socket, data, 'new-QSO')
+        values = self._decode_wire_message(client_socket, data, 'new-QSO',
+                                           NET_WIRE_QSO_ID)
         if values is None:
             return
         with self.log_lock:
             result = self.store.insert_if_absent(values)
+        outcome = {serverstore.INSERT_STORED: REPLY_STORED,
+                   serverstore.INSERT_DUPLICATE: REPLY_ALREADY_HELD}.get(
+                       result, REPLY_NOT_STORED)
+        self.send_wire_reply(client_socket, NET_WIRE_QSO_ID, self._guid_of(values),
+                             outcome)
         if result == serverstore.INSERT_STORED:
             self._relay_wire_message(client_socket, data)
             self._record_last_qso(client_socket, values, 'new')
@@ -1458,10 +1510,9 @@ class TR4WServer:
             logger.info("NEW QSO already in the server log - not stored, not relayed")
         elif result == serverstore.INSERT_FAILED:
             # The disk refused it. STILL RELAYED (TR4W issue 314, and the
-            # in-tree server): no packet acknowledges a QSO, the sender marks
-            # it sent once written and never offers it again, so withholding
-            # it would only take it from the other stations' dupe and mult
-            # checks. The next station to link restocks this server.
+            # in-tree server): withholding it would only take it from the other
+            # stations' dupe and mult checks. Its sender is told "not stored",
+            # keeps it owed and sends it again; stations ignore a guid they hold.
             self._relay_wire_message(client_socket, data)
             logger.error("NEW QSO could not be stored (database failure): "
                          "relayed anyway")
@@ -1470,32 +1521,36 @@ class TR4WServer:
 
     def _handle_wire_edit(self, client_socket: socket.socket, data: bytes):
         """EDIT: the newest QSO with that guid is rewritten whole, then the edit
-        is relayed and acknowledged. An edit for a guid the log does not hold
-        stores nothing and is still relayed and acknowledged (design 6.4). A
-        database failure relays and acknowledges nothing: the change is not
-        durable."""
-        values = self._decode_wire_message(client_socket, data, 'edited-QSO')
+        is relayed and answered "stored". An edit for a guid the log does not
+        hold stores nothing and is still relayed and answered "stored" (design
+        6.4; the station's restock sends such a row). A database failure is not
+        relayed and is answered "not stored": the change is not durable."""
+        values = self._decode_wire_message(client_socket, data, 'edited-QSO',
+                                           NET_WIRE_EDIT_ID)
         if values is None:
             return
         with self.log_lock:
             ok = self.store.update_newest(values)
         if not ok:
-            logger.warning("EDIT not stored (database failure): not relayed, "
-                           "not acknowledged")
+            logger.warning("EDIT not stored (database failure): not relayed")
+            self.send_wire_reply(client_socket, NET_WIRE_EDIT_ID,
+                                 self._guid_of(values), REPLY_NOT_STORED)
             return
         self._relay_wire_message(client_socket, data)
         self._record_last_qso(client_socket, values, 'edit')
-        self.send_confirm_message(client_socket)
+        self.send_wire_reply(client_socket, NET_WIRE_EDIT_ID, self._guid_of(values),
+                             REPLY_STORED)
 
     def _handle_wire_offline(self, client_socket: socket.socket, data: bytes,
                              run: '_OfflineRun'):
         """OFFLINE: stored (unless its guid is held) and NEVER relayed. The row
-        joins the pass's held run; its ACK is owed, and sent by
-        _finish_offline_run once the run is committed. A refused row is not
-        acknowledged."""
-        values = self._decode_wire_message(client_socket, data, 'offline-QSO')
-        if values is None or run.failed:
+        joins the pass's held run; its reply is owed, and sent by
+        _finish_offline_run once the run is committed, or has failed."""
+        values = self._decode_wire_message(client_socket, data, 'offline-QSO',
+                                           NET_WIRE_OFFLINE_ID)
+        if values is None:
             return
+        guid = self._guid_of(values)
         if not run.locked:
             self.log_lock.acquire()
             run.locked = True
@@ -1504,32 +1559,37 @@ class TR4WServer:
             except sqlite3.Error as e:
                 logger.error(f"cannot begin a held run: {e}")
                 run.failed = True
-                return
+        if run.failed:
+            run.replies.append((guid, REPLY_NOT_STORED))
+            return
         result = self.store.insert_if_absent(values)
         if result == serverstore.INSERT_STORED:
-            run.acks += 1
+            run.replies.append((guid, REPLY_STORED))
             self._record_last_qso(client_socket, values, 'offline')
         elif result == serverstore.INSERT_DUPLICATE:
-            # Not stored again, but acknowledged: the sender asked, and is told
-            # the server has it.
-            run.acks += 1
+            # Not stored again, and answered "already held" -- after the commit,
+            # because it may be held only by an earlier row of this run.
+            run.replies.append((guid, REPLY_ALREADY_HELD))
             logger.info("OFFLINE QSO already in the server log - not stored")
         elif result == serverstore.INSERT_FAILED:
             # The store rolled the WHOLE run back and ended the hold: nothing
-            # in it is durable, so nothing in it is acknowledged.
+            # in it is durable.
             run.failed = True
+            run.replies.append((guid, REPLY_NOT_STORED))
         else:
-            logger.warning(f"OFFLINE QSO {result}: not stored, not acknowledged")
+            logger.warning(f"OFFLINE QSO {result}: not stored")
+            run.replies.append((guid, REPLY_NOT_STORED))
 
     def _finish_offline_run(self, client_socket: socket.socket, run: '_OfflineRun'):
-        """Commit the held run, then (only if it committed) acknowledge its
-        rows. Releases log_lock. Leaves `run` empty. Never raises."""
+        """Commit the held run, then reply for each of its rows: what was decided
+        if it committed, "not stored" for every one if it did not. Releases
+        log_lock. Leaves `run` empty. Never raises."""
         if not run.locked:
             return
         ok = not run.failed
-        acks = run.acks
+        replies = run.replies
         run.locked = False
-        run.acks = 0
+        run.replies = []
         run.failed = False
         try:
             if not self.store.release():
@@ -1539,12 +1599,12 @@ class TR4WServer:
             ok = False
         finally:
             self.log_lock.release()
-        if not ok:
-            if acks:
-                logger.error(f"{acks} OFFLINE QSO(s) not acknowledged: not durable")
-            return
-        for _ in range(acks):
-            self.send_confirm_message(client_socket)
+        if not ok and replies:
+            logger.error(f"{len(replies)} OFFLINE QSO(s) answered \"not stored\": "
+                         f"not durable")
+        for guid, outcome in replies:
+            self.send_wire_reply(client_socket, NET_WIRE_OFFLINE_ID, guid,
+                                 outcome if ok else REPLY_NOT_STORED)
 
     def _require_hello(self, client_socket: socket.socket, what: str, peer: str):
         """Network protocol 2: the first message on a connection must be a HELLO.
@@ -1725,15 +1785,15 @@ class TR4WServer:
                 if self.store.set_meta(META_CONTEST, contest):
                     logger.info(f"Server contest is \"{contest}\"")
 
-    def send_confirm_message(self, client_socket: socket.socket):
-        """Send confirmation message to client"""
-        msg = TServerMessage(
-            sm_id=NET_SERVERMESSAGE_ID,
-            sm_message=SM_RECEIVED_UPDATED_QSO_MESSAGE,
-            sm_param=0
-        )
-        if self._safe_sendall(client_socket, msg.pack()):
-            self.bytes_sent += 8
+    def send_wire_reply(self, client_socket: socket.socket, kind_id: int,
+                        guid: str, outcome: int):
+        """The reply to one QSO message (protocol 7), to its sender only. Nothing
+        is sent when there is no guid to name."""
+        frame = build_wire_reply(kind_id, outcome, guid)
+        if frame is None:
+            return
+        if self._safe_sendall(client_socket, frame):
+            self.bytes_sent += len(frame)
 
     def update_client_status(self, client_socket: socket.socket, data: bytes):
         """Update client status (telnet connection, etc)"""
