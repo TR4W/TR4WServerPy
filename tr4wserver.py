@@ -175,7 +175,7 @@ SM_PROTOCOL_MISMATCH_MESSAGE = 8330
 # 7 (2026-11-29, TR4W issue 407): every QSO, EDIT and OFFLINE message with a
 # readable guid gets one reply naming the guid (NET_WIRE_REPLY_ID); a station
 # marks a row sent only on that reply.  The 8300 message is gone.
-NET_PROTOCOL_VERSION = 7
+NET_PROTOCOL_VERSION = 8
 
 # A variable-length message: 2-byte LE id, 4-byte LE payload length, payload.
 # For the QSO messages the payload is 1 sender byte (the station's ordinal, which

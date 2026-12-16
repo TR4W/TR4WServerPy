@@ -53,7 +53,7 @@ SERVER_APPLICATION_ID = 0x54523453
 SERVER_LOG_EXTENSION = '.tr4wsrv'
 
 # Rule 2.  Independent of the protocol version until W3 decides otherwise.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # Rule 5.
 IDENTITY_COLUMNS = ('guid',)

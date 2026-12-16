@@ -15,6 +15,13 @@
 
 ### Unreleased — NY4I
 
+#### Network protocol 8: one more wire column, store schema 3 (TR4W ARRL 10 Meter /MM region)
+
+- **`NET_PROTOCOL_VERSION` 7 -> 8.** A TR4W built since 2026-12-16 (TR4W-D12 043073722) adds `rcvd_itu_region` (numeric, empty default, the ITU region 1..3 a /MM station sent) to the QSO row: 92 columns, appended LAST (tag 92, index 91), so no earlier tag moved. The checksum covers every column in order, so a protocol-7 station and this server refuse each other at HELLO (`SM_PROTOCOL_MISMATCH`, both ways). The sync header's `schema` follows the protocol (8).
+- **`wire_columns.json`, `tests/data/columns.json` and `tests/data/golden_vectors.json`** are the TR4W tree's `tr4w/test/wire/columns.json` and `golden_vectors.json` (the vectors regenerated there by `make_vectors.py`, copied byte for byte). `wire.py` is unchanged: it is driven by the column list.
+- **Store schema 3** (was 2), as in the in-tree server. The qso table is built from `wire_columns.json`, so a new file gets `rcvd_itu_region INTEGER` last. **An existing `SERVERLOG.tr4wsrv` made by a protocol-7 server (schema 2, 91 columns) is refused with a message naming the schema, never opened for writing and never altered** (pinned by `test_a_schema_2_file_is_refused_untouched`); move it aside and restart for a new empty log. There is no in-place upgrade, as for schema 2.
+- Tests pin the protocol, the 92 columns, a region-3 row through the codec and the store, and the refusal of a schema-2 file.
+
 #### Network protocol 7: the server confirms each row by name (TR4W issue 407)
 
 - **`NET_PROTOCOL_VERSION` 6 → 7** (the sync stream's `schema` too). Both ends must be 7.

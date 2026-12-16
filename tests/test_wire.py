@@ -46,7 +46,7 @@ class TestGoldenVectors(unittest.TestCase):
 
    def test_there_are_vectors(self):
       self.assertEqual(len(VECTORS['rows']), 14)
-      self.assertEqual(len(COLUMNS), 91)
+      self.assertEqual(len(COLUMNS), 92)
 
    def test_canonical_stream_and_crc(self):
       for v in VECTORS['rows']:
@@ -89,6 +89,26 @@ class TestGoldenVectors(unittest.TestCase):
       v = VECTORS['rows'][1]
       self.assertLess(len(CODEC.encode(v['values'])),
                       len(CODEC.encode(v['values'], omit=False)))
+
+
+class TestItuRegion(unittest.TestCase):
+   """Protocol 8: rcvd_itu_region is the LAST column (tag 92, index 91)."""
+
+   def test_it_is_the_last_column_and_numeric(self):
+      self.assertEqual(NAMES[-1], 'rcvd_itu_region')
+      self.assertEqual(NAMES.index('rcvd_itu_region'), 91)
+      self.assertTrue(COLUMNS[-1]['num'])
+      self.assertEqual(COLUMNS[-1]['def'], '')
+
+   def test_a_region_3_row_round_trips_through_the_codec(self):
+      values = row(guid='mm-1', callsign='W1AW/MM', rcvd_itu_region='3')
+      text = CODEC.encode(values)
+      self.assertIn('"rcvd_itu_region":3', text.replace(' ', ''))
+      self.assertEqual(CODEC.decode_verified(text), values)
+
+   def test_a_row_with_no_region_omits_it(self):
+      text = CODEC.encode(row(guid='x', callsign='W1AW'))
+      self.assertNotIn('rcvd_itu_region', text)
 
 
 class TestEncode(unittest.TestCase):

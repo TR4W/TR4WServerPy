@@ -2,7 +2,7 @@ columns.json and golden_vectors.json in this folder are BYTE-FOR-BYTE COPIES of
 the TR4W tree's files:
 
    C:\tr4w-d12\tr4w\test\wire\columns.json          (the wire's columns: name, num, def)
-   C:\tr4w-d12\tr4w\test\wire\golden_vectors.json   (14 rows over 89 columns; made by
+   C:\tr4w-d12\tr4w\test\wire\golden_vectors.json   (14 rows over 92 columns; made by
                                                      make_vectors.py in that folder)
 
 Do not edit them here. Regenerate them in the TR4W tree and copy them across.
