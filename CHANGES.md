@@ -15,6 +15,13 @@
 
 ### Unreleased — NY4I
 
+#### Network protocol 9: one more wire column, store schema 4 (TR4W PCC club-member flag)
+
+- **`NET_PROTOCOL_VERSION` 8 -> 9.** TR4W 5.1.18 adds `rcvd_is_club_member` (numeric, empty default; 1 when the PCC station sent the club member's mark) to the QSO row: 93 columns, appended LAST (tag 93), so a protocol-8 station and this server refuse each other.
+- **`wire_columns.json`, `tests/data/columns.json` and `tests/data/golden_vectors.json`** are copied byte for byte from TR4W's `tr4w/test/wire`.
+- **Store schema 4** (was 3), as in the in-tree server (`WIRE_STORE_SCHEMA_VERSION` 4). **An existing `SERVERLOG.tr4wsrv` made by a protocol-8 server (schema 3) is refused untouched at open; move it aside to start a new log.**
+- Tests pin the protocol, the 93 columns, a club-member row through the codec and the store, and the refusal of a schema-3 file: 189 tests OK.
+
 #### Network protocol 8: one more wire column, store schema 3 (TR4W ARRL 10 Meter /MM region)
 
 - **`NET_PROTOCOL_VERSION` 7 -> 8.** A TR4W built since 2026-12-16 (TR4W-D12 043073722) adds `rcvd_itu_region` (numeric, empty default, the ITU region 1..3 a /MM station sent) to the QSO row: 92 columns, appended LAST (tag 92, index 91), so no earlier tag moved. The checksum covers every column in order, so a protocol-7 station and this server refuse each other at HELLO (`SM_PROTOCOL_MISMATCH`, both ways). The sync header's `schema` follows the protocol (8).

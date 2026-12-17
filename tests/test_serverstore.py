@@ -68,8 +68,8 @@ class TestDataCopies(unittest.TestCase):
       self._same_as_tree('golden_vectors.json')
 
    def test_shapes(self):
-      self.assertEqual(len(COLUMNS), 92)
-      self.assertEqual(VECTORS['columns'], 92)
+      self.assertEqual(len(COLUMNS), 93)
+      self.assertEqual(VECTORS['columns'], 93)
       self.assertEqual(len(VECTORS['rows']), 14)
 
 
@@ -164,14 +164,14 @@ class TestOpen(unittest.TestCase):
             serverstore.ServerStore(path, COLUMNS)
          self.assertIn('99', str(ctx.exception))
 
-   def test_a_schema_2_file_is_refused_untouched(self):
-      # Protocol 8 added rcvd_itu_region: a file made by a protocol-7 server
-      # (91 columns, schema 2) is another shape and is never opened or altered.
+   def test_a_schema_3_file_is_refused_untouched(self):
+      # Protocol 9 added rcvd_is_club_member: a file made by a protocol-8 server
+      # (92 columns, schema 3) is another shape and is never opened or altered.
       with tempfile.TemporaryDirectory() as tmp:
          path = self._path(tmp)
          serverstore.ServerStore(path, COLUMNS).close()
          conn = sqlite3.connect(path)
-         conn.execute("UPDATE meta SET value = 2 WHERE key = 'schema_version'")
+         conn.execute("UPDATE meta SET value = 3 WHERE key = 'schema_version'")
          conn.commit()
          conn.close()
          with open(path, 'rb') as f:
@@ -179,7 +179,7 @@ class TestOpen(unittest.TestCase):
          with self.assertRaises(serverstore.ServerStoreError) as ctx:
             serverstore.ServerStore(path, COLUMNS)
          self.assertIn('schema_version', str(ctx.exception))
-         self.assertIn('needs 3', str(ctx.exception))
+         self.assertIn('needs 4', str(ctx.exception))
          with open(path, 'rb') as f:
             self.assertEqual(f.read(), before)
 
@@ -317,7 +317,7 @@ def build_reference_database(path, rows):
    conn.execute('PRAGMA journal_mode = WAL')
    conn.execute('PRAGMA application_id = %d' % 0x54523453)
    conn.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value)')
-   conn.execute("INSERT INTO meta VALUES ('schema_version', 3)")
+   conn.execute("INSERT INTO meta VALUES ('schema_version', 4)")
    conn.execute(reference_create_table(COLUMNS))
    conn.execute('CREATE INDEX idx_qso_guid ON qso(guid)')
    marks = ','.join('?' * len(COLUMNS))
@@ -414,6 +414,19 @@ class TestGolden(StoreCase):
       back = self.store.read_all()
       self.assertEqual(back[0][NAMES.index('rcvd_itu_region')], '3')
       self.assertEqual(back[1][NAMES.index('rcvd_itu_region')], '')
+
+   def test_a_club_member_flag_is_stored_as_an_integer_and_read_back(self):
+      self.store.append(row(guid='m', rcvd_is_club_member='1'))
+      self.store.append(row(guid='n'))
+      conn = sqlite3.connect(self.path)
+      self.addCleanup(conn.close)
+      got = conn.execute("SELECT typeof(rcvd_is_club_member), "
+                         "rcvd_is_club_member FROM qso "
+                         "WHERE guid = 'm'").fetchone()
+      self.assertEqual(got, ('integer', 1))
+      back = self.store.read_all()
+      self.assertEqual(back[0][NAMES.index('rcvd_is_club_member')], '1')
+      self.assertEqual(back[1][NAMES.index('rcvd_is_club_member')], '')
 
    def test_null_and_zero_stay_distinct(self):
       self.store.append(row(guid='n'))                       # mult_domestic default 0

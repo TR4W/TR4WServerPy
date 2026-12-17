@@ -46,7 +46,7 @@ class TestGoldenVectors(unittest.TestCase):
 
    def test_there_are_vectors(self):
       self.assertEqual(len(VECTORS['rows']), 14)
-      self.assertEqual(len(COLUMNS), 92)
+      self.assertEqual(len(COLUMNS), 93)
 
    def test_canonical_stream_and_crc(self):
       for v in VECTORS['rows']:
@@ -92,13 +92,26 @@ class TestGoldenVectors(unittest.TestCase):
 
 
 class TestItuRegion(unittest.TestCase):
-   """Protocol 8: rcvd_itu_region is the LAST column (tag 92, index 91)."""
+   """Protocol 8: rcvd_itu_region is column 92 (index 91); protocol 9 puts
+   rcvd_is_club_member after it, as the last column (tag 93, index 92)."""
 
-   def test_it_is_the_last_column_and_numeric(self):
-      self.assertEqual(NAMES[-1], 'rcvd_itu_region')
+   def test_it_is_the_second_last_column_and_numeric(self):
+      self.assertEqual(NAMES[-2], 'rcvd_itu_region')
       self.assertEqual(NAMES.index('rcvd_itu_region'), 91)
+      self.assertTrue(COLUMNS[-2]['num'])
+      self.assertEqual(COLUMNS[-2]['def'], '')
+
+   def test_the_club_member_flag_is_the_last_column_and_numeric(self):
+      self.assertEqual(NAMES[-1], 'rcvd_is_club_member')
+      self.assertEqual(NAMES.index('rcvd_is_club_member'), 92)
       self.assertTrue(COLUMNS[-1]['num'])
       self.assertEqual(COLUMNS[-1]['def'], '')
+
+   def test_a_club_member_row_round_trips_through_the_codec(self):
+      values = row(guid='pcc-1', callsign='W1AW', rcvd_is_club_member='1')
+      text = CODEC.encode(values)
+      self.assertIn('"rcvd_is_club_member":1', text.replace(' ', ''))
+      self.assertEqual(CODEC.decode_verified(text), values)
 
    def test_a_region_3_row_round_trips_through_the_codec(self):
       values = row(guid='mm-1', callsign='W1AW/MM', rcvd_itu_region='3')
